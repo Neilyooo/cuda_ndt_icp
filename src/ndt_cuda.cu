@@ -1,6 +1,8 @@
 #include "cuda_icp_ndt/ndt_cuda.h"
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <Eigen/Dense>
 #include "cuda_icp_ndt/cuda_check.h"
 #include "cuda_icp_ndt/math_utils.h"
@@ -22,6 +24,80 @@ __device__ __forceinline__ int warpReduceSumInt(int v) {
     v += __shfl_down_sync(0xffffffff, v, offset);
   }
   return v;
+}
+
+__device__ __forceinline__ void matMul4x4(const float* A, const float* B, float* C) {
+  for (int c = 0; c < 4; ++c) {
+    for (int r = 0; r < 4; ++r) {
+      float sum = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        sum += A[r + k * 4] * B[k + c * 4];
+      }
+      C[r + c * 4] = sum;
+    }
+  }
+}
+
+__device__ __forceinline__ void se3Exp(const float* xi, float* T) {
+  const float vx = xi[0];
+  const float vy = xi[1];
+  const float vz = xi[2];
+  const float wx = xi[3];
+  const float wy = xi[4];
+  const float wz = xi[5];
+
+  const float theta = sqrtf(wx * wx + wy * wy + wz * wz);
+  float R[9];
+  float V[9];
+
+  if (theta > 1e-6f) {
+    const float inv_theta = 1.0f / theta;
+    const float ax = wx * inv_theta;
+    const float ay = wy * inv_theta;
+    const float az = wz * inv_theta;
+    const float s = sinf(theta);
+    const float c = cosf(theta);
+    const float one_c = 1.0f - c;
+
+    R[0] = c + ax * ax * one_c;
+    R[3] = ax * ay * one_c - az * s;
+    R[6] = ax * az * one_c + ay * s;
+    R[1] = ay * ax * one_c + az * s;
+    R[4] = c + ay * ay * one_c;
+    R[7] = ay * az * one_c - ax * s;
+    R[2] = az * ax * one_c - ay * s;
+    R[5] = az * ay * one_c + ax * s;
+    R[8] = c + az * az * one_c;
+
+    const float a = one_c * inv_theta;
+    const float b = (theta - s) * inv_theta;
+
+    V[0] = 1.0f + b * (ay * ay + az * az);
+    V[3] = -b * ax * ay - a * az;
+    V[6] = -b * ax * az + a * ay;
+    V[1] = -b * ay * ax + a * az;
+    V[4] = 1.0f + b * (ax * ax + az * az);
+    V[7] = -b * ay * az - a * ax;
+    V[2] = -b * az * ax - a * ay;
+    V[5] = -b * az * ay + a * ax;
+    V[8] = 1.0f + b * (ax * ax + ay * ay);
+  } else {
+    R[0] = 1.0f; R[3] = -wz;  R[6] = wy;
+    R[1] = wz;  R[4] = 1.0f; R[7] = -wx;
+    R[2] = -wy; R[5] = wx;  R[8] = 1.0f;
+    V[0] = 1.0f; V[3] = -0.5f * wz; V[6] = 0.5f * wy;
+    V[1] = 0.5f * wz; V[4] = 1.0f; V[7] = -0.5f * wx;
+    V[2] = -0.5f * wy; V[5] = 0.5f * wx; V[8] = 1.0f;
+  }
+
+  const float tx = V[0] * vx + V[3] * vy + V[6] * vz;
+  const float ty = V[1] * vx + V[4] * vy + V[7] * vz;
+  const float tz = V[2] * vx + V[5] * vy + V[8] * vz;
+
+  T[0] = R[0]; T[4] = R[3]; T[8]  = R[6]; T[12] = tx;
+  T[1] = R[1]; T[5] = R[4]; T[9]  = R[7]; T[13] = ty;
+  T[2] = R[2]; T[6] = R[5]; T[10] = R[8]; T[14] = tz;
+  T[3] = 0.0f; T[7] = 0.0f; T[11] = 0.0f; T[15] = 1.0f;
 }
 
 __device__ int flattenIndex(int ix, int iy, int iz, const int3& dims) {
@@ -48,10 +124,7 @@ __global__ void ndt_normal_equations_kernel(
     const int min_points_per_voxel,
     const float max_corr_distance2,
     const int search_radius,
-    const float r00, const float r01, const float r02,
-    const float r10, const float r11, const float r12,
-    const float r20, const float r21, const float r22,
-    const float tx, const float ty, const float tz,
+    const float* transform,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
   __shared__ float sA[21];
@@ -81,6 +154,19 @@ __global__ void ndt_normal_equations_kernel(
   int inl = 0;
 
   if (active) {
+    const float r00 = transform[0];
+    const float r10 = transform[1];
+    const float r20 = transform[2];
+    const float r01 = transform[4];
+    const float r11 = transform[5];
+    const float r21 = transform[6];
+    const float r02 = transform[8];
+    const float r12 = transform[9];
+    const float r22 = transform[10];
+    const float tx = transform[12];
+    const float ty = transform[13];
+    const float tz = transform[14];
+
     const float sx = src.x[idx];
     const float sy = src.y[idx];
     const float sz = src.z[idx];
@@ -236,6 +322,85 @@ __global__ void ndt_normal_equations_kernel(
     atomicAddDouble(total_error, static_cast<double>(sErr));
   }
 }
+
+__global__ void ndt_solve_update_kernel(const double* A_upper,
+                                       const double* b_vec,
+                                       const int* inliers,
+                                       float* transform,
+                                       float* step_norm) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  if (*inliers <= 0) {
+    *step_norm = 0.0f;
+    return;
+  }
+
+  double A[6][7];
+  int k = 0;
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) {
+      const double v = A_upper[k++];
+      A[row][col] = v;
+      A[col][row] = v;
+    }
+  }
+  for (int i = 0; i < 6; ++i) {
+    A[i][6] = -b_vec[i];
+  }
+  const double lambda = 1e-3;
+  for (int i = 0; i < 6; ++i) {
+    A[i][i] += lambda;
+  }
+
+  for (int col = 0; col < 6; ++col) {
+    int pivot = col;
+    double max_val = fabs(A[col][col]);
+    for (int row = col + 1; row < 6; ++row) {
+      const double v = fabs(A[row][col]);
+      if (v > max_val) {
+        max_val = v;
+        pivot = row;
+      }
+    }
+    if (max_val < 1e-12) {
+      *step_norm = 0.0f;
+      return;
+    }
+    if (pivot != col) {
+      for (int j = col; j < 7; ++j) {
+        double tmp = A[col][j];
+        A[col][j] = A[pivot][j];
+        A[pivot][j] = tmp;
+      }
+    }
+    const double inv = 1.0 / A[col][col];
+    for (int j = col; j < 7; ++j) {
+      A[col][j] *= inv;
+    }
+    for (int row = 0; row < 6; ++row) {
+      if (row == col) continue;
+      const double factor = A[row][col];
+      for (int j = col; j < 7; ++j) {
+        A[row][j] -= factor * A[col][j];
+      }
+    }
+  }
+
+  float dx[6];
+  float norm2 = 0.0f;
+  for (int i = 0; i < 6; ++i) {
+    dx[i] = static_cast<float>(A[i][6]);
+    norm2 += dx[i] * dx[i];
+  }
+  *step_norm = sqrtf(norm2);
+
+  float delta[16];
+  se3Exp(dx, delta);
+  float updated[16];
+  matMul4x4(delta, transform, updated);
+  for (int i = 0; i < 16; ++i) {
+    transform[i] = updated[i];
+  }
+}
 }  // namespace
 
 CudaNDT::CudaNDT(cudaStream_t stream) : RegistrationBase(stream) {
@@ -243,6 +408,8 @@ CudaNDT::CudaNDT(cudaStream_t stream) : RegistrationBase(stream) {
   CUDA_CHECK(cudaMalloc(&d_b_, sizeof(double) * 6));
   CUDA_CHECK(cudaMalloc(&d_inliers_, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_error_, sizeof(double)));
+  CUDA_CHECK(cudaMalloc(&d_transform_, sizeof(float) * 16));
+  CUDA_CHECK(cudaMalloc(&d_step_norm_, sizeof(float)));
 }
 
 CudaNDT::~CudaNDT() {
@@ -253,6 +420,8 @@ CudaNDT::~CudaNDT() {
   if (d_b_) CUDA_CHECK(cudaFree(d_b_));
   if (d_inliers_) CUDA_CHECK(cudaFree(d_inliers_));
   if (d_error_) CUDA_CHECK(cudaFree(d_error_));
+  if (d_transform_) CUDA_CHECK(cudaFree(d_transform_));
+  if (d_step_norm_) CUDA_CHECK(cudaFree(d_step_norm_));
 }
 
 void CudaNDT::setInputTarget(const PointsSoAHost& target,
@@ -315,7 +484,8 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
     transformation_probability_ = 0.0f;
     return;
   }
-  final_transform_ = guess;
+  std::memcpy(final_transform_.data(), guess.data(), sizeof(float) * 16);
+  CUDA_CHECK(cudaMemcpyAsync(d_transform_, guess.data(), sizeof(float) * 16, cudaMemcpyHostToDevice, stream_));
   converged_ = false;
   final_num_iterations_ = 0;
   bool expanded_once = false;
@@ -326,30 +496,24 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
     CUDA_CHECK(cudaMemsetAsync(d_inliers_, 0, sizeof(int), stream_));
     CUDA_CHECK(cudaMemsetAsync(d_error_, 0, sizeof(double), stream_));
 
-    const Eigen::Matrix3f R = final_transform_.block<3,3>(0,0);
-    const Eigen::Vector3f t = final_transform_.block<3,1>(0,3);
-
     const int threads = 256;
     const int blocks = (d_source_.n + threads - 1) / threads;
     ndt_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
         d_source_, stats_dev_, min_points_per_voxel_, max_corr_distance2_, search_radius_,
-        R(0,0), R(0,1), R(0,2),
-        R(1,0), R(1,1), R(1,2),
-        R(2,0), R(2,1), R(2,2),
-        t.x(), t.y(), t.z(),
+        d_transform_,
         d_A_, d_b_, d_inliers_, d_error_);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaGetLastError());
 
-    double h_A[21] = {0.0};
-    double h_b[6] = {0.0};
     int h_inliers = 0;
     double h_error = 0.0;
+    float h_step = 0.0f;
 
-    CUDA_CHECK(cudaMemcpyAsync(h_A, d_A_, sizeof(double) * 21, cudaMemcpyDeviceToHost, stream_));
-    CUDA_CHECK(cudaMemcpyAsync(h_b, d_b_, sizeof(double) * 6, cudaMemcpyDeviceToHost, stream_));
+    ndt_solve_update_kernel<<<1, 1, 0, stream_>>>(d_A_, d_b_, d_inliers_, d_transform_, d_step_norm_);
+    CUDA_CHECK(cudaGetLastError());
+
     CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&h_error, d_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_step, d_step_norm_, sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
     if (h_inliers == 0) {
@@ -363,40 +527,18 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
       break;
     }
 
-    Eigen::Matrix<double, 6, 6> A = Eigen::Matrix<double, 6, 6>::Zero();
-    Eigen::Matrix<double, 6, 1> b;
-    int k = 0;
-    for (int row = 0; row < 6; ++row) {
-      for (int col = row; col < 6; ++col) {
-        A(row, col) = h_A[k];
-        A(col, row) = h_A[k];
-        ++k;
-      }
-    }
-    for (int i = 0; i < 6; ++i) {
-      b(i) = h_b[i];
-    }
-
-    const double lambda = 1e-3;
-    for (int i = 0; i < 6; ++i) {
-      A(i, i) += lambda;
-    }
-
-    Eigen::Matrix<double, 6, 1> dx = A.ldlt().solve(-b);
-    if (!dx.allFinite()) {
-      break;
-    }
-
-    const float step_norm = static_cast<float>(dx.norm());
-    final_transform_ = se3Exp(dx.cast<float>()) * final_transform_;
     transformation_probability_ = static_cast<float>(std::exp(-0.5 * (h_error / h_inliers)));
 
     final_num_iterations_ = iter + 1;
-    if (step_norm < transformation_epsilon_) {
+    if (h_step < transformation_epsilon_) {
       converged_ = true;
       break;
     }
   }
+
+  CUDA_CHECK(cudaMemcpyAsync(final_transform_.data(), d_transform_, sizeof(float) * 16,
+                             cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 }  // namespace cuda_icp_ndt

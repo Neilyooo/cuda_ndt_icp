@@ -45,6 +45,8 @@ private:
   double* d_b_ = nullptr;
   int* d_inliers_ = nullptr;
   double* d_error_ = nullptr;
+  float* d_transform_ = nullptr;
+  float* d_step_norm_ = nullptr;
 
   float fitness_score_ = 0.0f;
 };
