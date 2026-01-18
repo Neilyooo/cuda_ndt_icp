@@ -1,0 +1,367 @@
+#include "cuda_icp_ndt/ndt_cuda.h"
+
+#include <cstdio>
+#include <Eigen/Dense>
+#include "cuda_icp_ndt/cuda_check.h"
+#include "cuda_icp_ndt/math_utils.h"
+#include "cuda_icp_ndt/cuda_atomic.h"
+
+namespace cuda_icp_ndt {
+
+namespace {
+
+__device__ int flattenIndex(int ix, int iy, int iz, const int3& dims) {
+  return ix + iy * dims.x + iz * dims.x * dims.y;
+}
+
+__device__ bool voxelCoord(const float3& p, float voxel_size, const float3& min_bound,
+                           const int3& dims, int3* out) {
+  const int ix = static_cast<int>(floorf((p.x - min_bound.x) / voxel_size));
+  const int iy = static_cast<int>(floorf((p.y - min_bound.y) / voxel_size));
+  const int iz = static_cast<int>(floorf((p.z - min_bound.z) / voxel_size));
+  if (ix < 0 || iy < 0 || iz < 0 || ix >= dims.x || iy >= dims.y || iz >= dims.z) {
+    return false;
+  }
+  out->x = ix;
+  out->y = iy;
+  out->z = iz;
+  return true;
+}
+
+__global__ void ndt_normal_equations_kernel(
+    const PointsSoADevice src,
+    const VoxelGridStatsDevice stats,
+    const int min_points_per_voxel,
+    const float max_corr_distance2,
+    const int search_radius,
+    const float r00, const float r01, const float r02,
+    const float r10, const float r11, const float r12,
+    const float r20, const float r21, const float r22,
+    const float tx, const float ty, const float tz,
+    double* A_upper, double* b_vec, int* inliers, double* total_error) {
+
+  __shared__ double sA[21];
+  __shared__ double sB[6];
+  __shared__ double sErr;
+  __shared__ int sInliers;
+
+  if (threadIdx.x < 21) {
+    sA[threadIdx.x] = 0.0;
+  }
+  if (threadIdx.x < 6) {
+    sB[threadIdx.x] = 0.0;
+  }
+  if (threadIdx.x == 0) {
+    sErr = 0.0;
+    sInliers = 0;
+  }
+  __syncthreads();
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= src.n) return;
+
+  const float sx = src.x[idx];
+  const float sy = src.y[idx];
+  const float sz = src.z[idx];
+
+  const float px = r00 * sx + r01 * sy + r02 * sz + tx;
+  const float py = r10 * sx + r11 * sy + r12 * sz + ty;
+  const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
+
+  float3 p{px, py, pz};
+  int3 vc;
+  if (!voxelCoord(p, stats.voxel_size, stats.min_bound, stats.dims, &vc)) {
+    return;
+  }
+  int best_voxel = -1;
+  float best_maha = 1e30f;
+
+  for (int dz = -search_radius; dz <= search_radius; ++dz) {
+    for (int dy = -search_radius; dy <= search_radius; ++dy) {
+      for (int dx = -search_radius; dx <= search_radius; ++dx) {
+        const int nx = vc.x + dx;
+        const int ny = vc.y + dy;
+        const int nz = vc.z + dz;
+        if (nx < 0 || ny < 0 || nz < 0 || nx >= stats.dims.x || ny >= stats.dims.y || nz >= stats.dims.z) {
+          continue;
+        }
+        const int voxel_id = flattenIndex(nx, ny, nz, stats.dims);
+        if (stats.count[voxel_id] < min_points_per_voxel) {
+          continue;
+        }
+        const float mx = stats.mean_x[voxel_id];
+        const float my = stats.mean_y[voxel_id];
+        const float mz = stats.mean_z[voxel_id];
+
+        const float inv_xx = stats.inv_xx[voxel_id];
+        const float inv_xy = stats.inv_xy[voxel_id];
+        const float inv_xz = stats.inv_xz[voxel_id];
+        const float inv_yy = stats.inv_yy[voxel_id];
+        const float inv_yz = stats.inv_yz[voxel_id];
+        const float inv_zz = stats.inv_zz[voxel_id];
+
+        const float rx = px - mx;
+        const float ry = py - my;
+        const float rz = pz - mz;
+        const float euclid2 = rx * rx + ry * ry + rz * rz;
+        if (euclid2 > max_corr_distance2) {
+          continue;
+        }
+        const float q0 = inv_xx * rx + inv_xy * ry + inv_xz * rz;
+        const float q1 = inv_xy * rx + inv_yy * ry + inv_yz * rz;
+        const float q2 = inv_xz * rx + inv_yz * ry + inv_zz * rz;
+        const float maha = rx * q0 + ry * q1 + rz * q2;
+        if (maha < best_maha) {
+          best_maha = maha;
+          best_voxel = voxel_id;
+        }
+      }
+    }
+  }
+
+  if (best_voxel < 0) {
+    return;
+  }
+
+  const float mx = stats.mean_x[best_voxel];
+  const float my = stats.mean_y[best_voxel];
+  const float mz = stats.mean_z[best_voxel];
+
+  const float inv_xx = stats.inv_xx[best_voxel];
+  const float inv_xy = stats.inv_xy[best_voxel];
+  const float inv_xz = stats.inv_xz[best_voxel];
+  const float inv_yy = stats.inv_yy[best_voxel];
+  const float inv_yz = stats.inv_yz[best_voxel];
+  const float inv_zz = stats.inv_zz[best_voxel];
+
+  const float rx = px - mx;
+  const float ry = py - my;
+  const float rz = pz - mz;
+  const float maha = best_maha;
+  const float weight = expf(-0.5f * maha);
+
+  const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
+  const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
+  const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
+  const float j03 = 0.0f, j04 =  pz, j05 = -py;
+  const float j13 = -pz, j14 = 0.0f, j15 =  px;
+  const float j23 =  py, j24 = -px, j25 = 0.0f;
+
+  const float wr0 = (inv_xx * rx + inv_xy * ry + inv_xz * rz) * weight;
+  const float wr1 = (inv_xy * rx + inv_yy * ry + inv_yz * rz) * weight;
+  const float wr2 = (inv_xz * rx + inv_yz * ry + inv_zz * rz) * weight;
+
+  const float b0 = j00 * wr0 + j10 * wr1 + j20 * wr2;
+  const float b1 = j01 * wr0 + j11 * wr1 + j21 * wr2;
+  const float b2 = j02 * wr0 + j12 * wr1 + j22 * wr2;
+  const float b3 = j03 * wr0 + j13 * wr1 + j23 * wr2;
+  const float b4 = j04 * wr0 + j14 * wr1 + j24 * wr2;
+  const float b5 = j05 * wr0 + j15 * wr1 + j25 * wr2;
+
+  const float j[3][6] = {
+      {j00, j01, j02, j03, j04, j05},
+      {j10, j11, j12, j13, j14, j15},
+      {j20, j21, j22, j23, j24, j25}
+  };
+
+  double a[21] = {0.0};
+  int k = 0;
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) {
+      const float jw0 = inv_xx * j[0][col] + inv_xy * j[1][col] + inv_xz * j[2][col];
+      const float jw1 = inv_xy * j[0][col] + inv_yy * j[1][col] + inv_yz * j[2][col];
+      const float jw2 = inv_xz * j[0][col] + inv_yz * j[1][col] + inv_zz * j[2][col];
+      double sum = (j[0][row] * jw0 + j[1][row] * jw1 + j[2][row] * jw2) * weight;
+      a[k++] = sum;
+    }
+  }
+
+  for (int i = 0; i < 21; ++i) {
+    atomicAddDouble(&sA[i], a[i]);
+  }
+  atomicAddDouble(&sB[0], b0);
+  atomicAddDouble(&sB[1], b1);
+  atomicAddDouble(&sB[2], b2);
+  atomicAddDouble(&sB[3], b3);
+  atomicAddDouble(&sB[4], b4);
+  atomicAddDouble(&sB[5], b5);
+  atomicAdd(&sInliers, 1);
+  atomicAddDouble(&sErr, static_cast<double>(maha));
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    for (int i = 0; i < 21; ++i) {
+      atomicAddDouble(&A_upper[i], sA[i]);
+    }
+    for (int i = 0; i < 6; ++i) {
+      atomicAddDouble(&b_vec[i], sB[i]);
+    }
+    atomicAdd(inliers, sInliers);
+    atomicAddDouble(total_error, sErr);
+  }
+}
+
+}  // namespace
+
+CudaNDT::CudaNDT(cudaStream_t stream) : RegistrationBase(stream) {
+  CUDA_CHECK(cudaMalloc(&d_A_, sizeof(double) * 21));
+  CUDA_CHECK(cudaMalloc(&d_b_, sizeof(double) * 6));
+  CUDA_CHECK(cudaMalloc(&d_inliers_, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_error_, sizeof(double)));
+}
+
+CudaNDT::~CudaNDT() {
+  d_target_.free();
+  d_source_.free();
+  stats_dev_.free();
+  if (d_A_) CUDA_CHECK(cudaFree(d_A_));
+  if (d_b_) CUDA_CHECK(cudaFree(d_b_));
+  if (d_inliers_) CUDA_CHECK(cudaFree(d_inliers_));
+  if (d_error_) CUDA_CHECK(cudaFree(d_error_));
+}
+
+void CudaNDT::setInputTarget(const PointsSoAHost& target,
+                             float voxel_size,
+                             int min_points_per_voxel) {
+  min_points_per_voxel_ = min_points_per_voxel;
+  if (target.n != last_target_n_ ||
+      target.x.data() != last_target_x_ ||
+      target.y.data() != last_target_y_ ||
+      target.z.data() != last_target_z_) {
+    d_target_.upload(target, stream_);
+    last_target_n_ = target.n;
+    last_target_x_ = target.x.data();
+    last_target_y_ = target.y.data();
+    last_target_z_ = target.z.data();
+  }
+  stats_ready_ = false;
+  if (!max_corr_set_) {
+    max_corr_distance_ = voxel_size * 2.5f;
+    max_corr_distance2_ = max_corr_distance_ * max_corr_distance_;
+  }
+  const float regularization = voxel_size * voxel_size * 0.25f;
+  stats_ready_ = buildVoxelGridStatsGPU(
+      d_target_, voxel_size, min_points_per_voxel_, regularization, max_corr_distance_, kMaxVoxelsLimit,
+      &stats_dev_, &stats_meta_, stream_);
+  if (!stats_ready_) {
+    std::fprintf(stderr, "[CudaNDT] target voxel stats failed.\n");
+    return;
+  }
+}
+
+void CudaNDT::setMaxCorrespondenceDistance(float distance) {
+  max_corr_distance_ = distance;
+  max_corr_distance2_ = distance > 0.0f ? distance * distance : -1.0f;
+  max_corr_set_ = true;
+}
+
+void CudaNDT::setSearchRadius(int radius) {
+  search_radius_ = radius < 1 ? 1 : radius;
+}
+
+void CudaNDT::setInputSource(const PointsSoAHost& source) {
+  if (source.n != last_source_n_ ||
+      source.x.data() != last_source_x_ ||
+      source.y.data() != last_source_y_ ||
+      source.z.data() != last_source_z_) {
+    d_source_.upload(source, stream_);
+    last_source_n_ = source.n;
+    last_source_x_ = source.x.data();
+    last_source_y_ = source.y.data();
+    last_source_z_ = source.z.data();
+  }
+}
+
+void CudaNDT::align(const Eigen::Matrix4f& guess) {
+  if (d_target_.n == 0 || d_source_.n == 0 || !stats_ready_) {
+    converged_ = false;
+    final_num_iterations_ = 0;
+    final_transform_ = guess;
+    transformation_probability_ = 0.0f;
+    return;
+  }
+  final_transform_ = guess;
+  converged_ = false;
+  final_num_iterations_ = 0;
+  bool expanded_once = false;
+
+  for (int iter = 0; iter < max_iterations_; ++iter) {
+    CUDA_CHECK(cudaMemsetAsync(d_A_, 0, sizeof(double) * 21, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_b_, 0, sizeof(double) * 6, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_inliers_, 0, sizeof(int), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_error_, 0, sizeof(double), stream_));
+
+    const Eigen::Matrix3f R = final_transform_.block<3,3>(0,0);
+    const Eigen::Vector3f t = final_transform_.block<3,1>(0,3);
+
+    const int threads = 256;
+    const int blocks = (d_source_.n + threads - 1) / threads;
+    ndt_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
+        d_source_, stats_dev_, min_points_per_voxel_, max_corr_distance2_, search_radius_,
+        R(0,0), R(0,1), R(0,2),
+        R(1,0), R(1,1), R(1,2),
+        R(2,0), R(2,1), R(2,2),
+        t.x(), t.y(), t.z(),
+        d_A_, d_b_, d_inliers_, d_error_);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaGetLastError());
+
+    double h_A[21] = {0.0};
+    double h_b[6] = {0.0};
+    int h_inliers = 0;
+    double h_error = 0.0;
+
+    CUDA_CHECK(cudaMemcpyAsync(h_A, d_A_, sizeof(double) * 21, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_b, d_b_, sizeof(double) * 6, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_error, d_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (h_inliers == 0) {
+      if (!expanded_once) {
+        max_corr_distance2_ *= 4.0f;
+        search_radius_ = search_radius_ < 3 ? search_radius_ + 1 : 3;
+        expanded_once = true;
+        --iter;
+        continue;
+      }
+      break;
+    }
+
+    Eigen::Matrix<double, 6, 6> A = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 1> b;
+    int k = 0;
+    for (int row = 0; row < 6; ++row) {
+      for (int col = row; col < 6; ++col) {
+        A(row, col) = h_A[k];
+        A(col, row) = h_A[k];
+        ++k;
+      }
+    }
+    for (int i = 0; i < 6; ++i) {
+      b(i) = h_b[i];
+    }
+
+    const double lambda = 1e-3;
+    for (int i = 0; i < 6; ++i) {
+      A(i, i) += lambda;
+    }
+
+    Eigen::Matrix<double, 6, 1> dx = A.ldlt().solve(-b);
+    if (!dx.allFinite()) {
+      break;
+    }
+
+    const float step_norm = static_cast<float>(dx.norm());
+    final_transform_ = se3Exp(dx.cast<float>()) * final_transform_;
+    transformation_probability_ = static_cast<float>(std::exp(-0.5 * (h_error / h_inliers)));
+
+    final_num_iterations_ = iter + 1;
+    if (step_norm < transformation_epsilon_) {
+      converged_ = true;
+      break;
+    }
+  }
+}
+
+}  // namespace cuda_icp_ndt

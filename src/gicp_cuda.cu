@@ -1,0 +1,434 @@
+#include "cuda_icp_ndt/gicp_cuda.h"
+
+#include <cmath>
+#include <cstdio>
+#include <Eigen/Dense>
+#include "cuda_icp_ndt/cuda_check.h"
+#include "cuda_icp_ndt/math_utils.h"
+#include "cuda_icp_ndt/cuda_atomic.h"
+
+namespace cuda_icp_ndt {
+
+namespace {
+
+__device__ int flattenIndex(int ix, int iy, int iz, const int3& dims) {
+  return ix + iy * dims.x + iz * dims.x * dims.y;
+}
+
+__device__ bool voxelCoord(const float3& p, float voxel_size, const float3& min_bound,
+                           const int3& dims, int3* out) {
+  const int ix = static_cast<int>(floorf((p.x - min_bound.x) / voxel_size));
+  const int iy = static_cast<int>(floorf((p.y - min_bound.y) / voxel_size));
+  const int iz = static_cast<int>(floorf((p.z - min_bound.z) / voxel_size));
+  if (ix < 0 || iy < 0 || iz < 0 || ix >= dims.x || iy >= dims.y || iz >= dims.z) {
+    return false;
+  }
+  out->x = ix;
+  out->y = iy;
+  out->z = iz;
+  return true;
+}
+
+__device__ bool invertSymmetric3x3(const float xx, const float xy, const float xz,
+                                   const float yy, const float yz, const float zz,
+                                   float* out_xx, float* out_xy, float* out_xz,
+                                   float* out_yy, float* out_yz, float* out_zz) {
+  const float det = xx * (yy * zz - yz * yz) - xy * (xy * zz - xz * yz) + xz * (xy * yz - xz * yy);
+  if (fabsf(det) < 1e-9f) {
+    return false;
+  }
+  const float inv_det = 1.0f / det;
+  *out_xx = (yy * zz - yz * yz) * inv_det;
+  *out_xy = (xz * yz - xy * zz) * inv_det;
+  *out_xz = (xy * yz - xz * yy) * inv_det;
+  *out_yy = (xx * zz - xz * xz) * inv_det;
+  *out_yz = (xz * xy - xx * yz) * inv_det;
+  *out_zz = (xx * yy - xy * xy) * inv_det;
+  return true;
+}
+
+__global__ void gicp_normal_equations_kernel(
+    const PointsSoADevice src,
+    const PointsSoADevice tgt,
+    const VoxelGridIndexDevice grid,
+    const VoxelGridStatsDevice tgt_stats,
+    const VoxelGridStatsDevice src_stats,
+    const float max_corr_distance2,
+    const int search_radius,
+    const int min_points_per_voxel,
+    const float r00, const float r01, const float r02,
+    const float r10, const float r11, const float r12,
+    const float r20, const float r21, const float r22,
+    const float tx, const float ty, const float tz,
+    double* A_upper, double* b_vec, int* inliers, double* total_error) {
+
+  __shared__ double sA[21];
+  __shared__ double sB[6];
+  __shared__ double sErr;
+  __shared__ int sInliers;
+
+  if (threadIdx.x < 21) {
+    sA[threadIdx.x] = 0.0;
+  }
+  if (threadIdx.x < 6) {
+    sB[threadIdx.x] = 0.0;
+  }
+  if (threadIdx.x == 0) {
+    sErr = 0.0;
+    sInliers = 0;
+  }
+  __syncthreads();
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= src.n) return;
+
+  const float sx = src.x[idx];
+  const float sy = src.y[idx];
+  const float sz = src.z[idx];
+
+  const float px = r00 * sx + r01 * sy + r02 * sz + tx;
+  const float py = r10 * sx + r11 * sy + r12 * sz + ty;
+  const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
+
+  float3 p{px, py, pz};
+  int3 vc;
+  if (!voxelCoord(p, grid.voxel_size, grid.min_bound, grid.dims, &vc)) {
+    return;
+  }
+
+  float best_dist = 1e30f;
+  int best_idx = -1;
+  int best_voxel = -1;
+
+  for (int dz = -search_radius; dz <= search_radius; ++dz) {
+    for (int dy = -search_radius; dy <= search_radius; ++dy) {
+      for (int dx = -search_radius; dx <= search_radius; ++dx) {
+        const int nx = vc.x + dx;
+        const int ny = vc.y + dy;
+        const int nz = vc.z + dz;
+        if (nx < 0 || ny < 0 || nz < 0 || nx >= grid.dims.x || ny >= grid.dims.y || nz >= grid.dims.z) {
+          continue;
+        }
+        const int voxel_id = flattenIndex(nx, ny, nz, grid.dims);
+        const int start = grid.voxel_offsets[voxel_id];
+        const int end = grid.voxel_offsets[voxel_id + 1];
+        for (int i = start; i < end; ++i) {
+          const int tidx = grid.point_indices[i];
+          const float dxp = px - tgt.x[tidx];
+          const float dyp = py - tgt.y[tidx];
+          const float dzp = pz - tgt.z[tidx];
+          const float dist = dxp * dxp + dyp * dyp + dzp * dzp;
+          if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = tidx;
+            best_voxel = voxel_id;
+          }
+        }
+      }
+    }
+  }
+
+  if (best_idx < 0 || best_voxel < 0 || best_dist > max_corr_distance2) {
+    return;
+  }
+
+  float3 tgt_voxel_coord;
+  int3 tgt_vox;
+  tgt_voxel_coord.x = tgt.x[best_idx];
+  tgt_voxel_coord.y = tgt.y[best_idx];
+  tgt_voxel_coord.z = tgt.z[best_idx];
+  if (!voxelCoord(tgt_voxel_coord, tgt_stats.voxel_size, tgt_stats.min_bound, tgt_stats.dims, &tgt_vox)) {
+    return;
+  }
+  best_voxel = flattenIndex(tgt_vox.x, tgt_vox.y, tgt_vox.z, tgt_stats.dims);
+
+  float3 src_voxel_coord;
+  int3 src_vox;
+  src_voxel_coord.x = sx;
+  src_voxel_coord.y = sy;
+  src_voxel_coord.z = sz;
+  if (!voxelCoord(src_voxel_coord, src_stats.voxel_size, src_stats.min_bound, src_stats.dims, &src_vox)) {
+    return;
+  }
+  const int src_voxel_id = flattenIndex(src_vox.x, src_vox.y, src_vox.z, src_stats.dims);
+
+  if (tgt_stats.count[best_voxel] < min_points_per_voxel ||
+      src_stats.count[src_voxel_id] < min_points_per_voxel) {
+    return;
+  }
+
+  const float cxx = src_stats.cov_xx[src_voxel_id];
+  const float cxy = src_stats.cov_xy[src_voxel_id];
+  const float cxz = src_stats.cov_xz[src_voxel_id];
+  const float cyy = src_stats.cov_yy[src_voxel_id];
+  const float cyz = src_stats.cov_yz[src_voxel_id];
+  const float czz = src_stats.cov_zz[src_voxel_id];
+
+  const float txx = tgt_stats.cov_xx[best_voxel];
+  const float txy = tgt_stats.cov_xy[best_voxel];
+  const float txz = tgt_stats.cov_xz[best_voxel];
+  const float tyy = tgt_stats.cov_yy[best_voxel];
+  const float tyz = tgt_stats.cov_yz[best_voxel];
+  const float tzz = tgt_stats.cov_zz[best_voxel];
+
+  const float r00f = r00, r01f = r01, r02f = r02;
+  const float r10f = r10, r11f = r11, r12f = r12;
+  const float r20f = r20, r21f = r21, r22f = r22;
+
+  const float rc00 = r00f * cxx + r01f * cxy + r02f * cxz;
+  const float rc01 = r00f * cxy + r01f * cyy + r02f * cyz;
+  const float rc02 = r00f * cxz + r01f * cyz + r02f * czz;
+
+  const float rc10 = r10f * cxx + r11f * cxy + r12f * cxz;
+  const float rc11 = r10f * cxy + r11f * cyy + r12f * cyz;
+  const float rc12 = r10f * cxz + r11f * cyz + r12f * czz;
+
+  const float rc20 = r20f * cxx + r21f * cxy + r22f * cxz;
+  const float rc21 = r20f * cxy + r21f * cyy + r22f * cyz;
+  const float rc22 = r20f * cxz + r21f * cyz + r22f * czz;
+
+  const float sxx = rc00 * r00f + rc01 * r01f + rc02 * r02f + txx;
+  const float sxy = rc00 * r10f + rc01 * r11f + rc02 * r12f + txy;
+  const float sxz = rc00 * r20f + rc01 * r21f + rc02 * r22f + txz;
+  const float syy = rc10 * r10f + rc11 * r11f + rc12 * r12f + tyy;
+  const float syz = rc10 * r20f + rc11 * r21f + rc12 * r22f + tyz;
+  const float szz = rc20 * r20f + rc21 * r21f + rc22 * r22f + tzz;
+
+  float inv_xx, inv_xy, inv_xz, inv_yy, inv_yz, inv_zz;
+  if (!invertSymmetric3x3(sxx, sxy, sxz, syy, syz, szz,
+                          &inv_xx, &inv_xy, &inv_xz, &inv_yy, &inv_yz, &inv_zz)) {
+    return;
+  }
+
+  const float rx = px - tgt.x[best_idx];
+  const float ry = py - tgt.y[best_idx];
+  const float rz = pz - tgt.z[best_idx];
+
+  const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
+  const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
+  const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
+  const float j03 = 0.0f, j04 =  pz, j05 = -py;
+  const float j13 = -pz, j14 = 0.0f, j15 =  px;
+  const float j23 =  py, j24 = -px, j25 = 0.0f;
+
+  const float wr0 = inv_xx * rx + inv_xy * ry + inv_xz * rz;
+  const float wr1 = inv_xy * rx + inv_yy * ry + inv_yz * rz;
+  const float wr2 = inv_xz * rx + inv_yz * ry + inv_zz * rz;
+
+  const float b0 = j00 * wr0 + j10 * wr1 + j20 * wr2;
+  const float b1 = j01 * wr0 + j11 * wr1 + j21 * wr2;
+  const float b2 = j02 * wr0 + j12 * wr1 + j22 * wr2;
+  const float b3 = j03 * wr0 + j13 * wr1 + j23 * wr2;
+  const float b4 = j04 * wr0 + j14 * wr1 + j24 * wr2;
+  const float b5 = j05 * wr0 + j15 * wr1 + j25 * wr2;
+
+  const float j[3][6] = {
+      {j00, j01, j02, j03, j04, j05},
+      {j10, j11, j12, j13, j14, j15},
+      {j20, j21, j22, j23, j24, j25}
+  };
+
+  double a[21] = {0.0};
+  int k = 0;
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) {
+      const float jw0 = inv_xx * j[0][col] + inv_xy * j[1][col] + inv_xz * j[2][col];
+      const float jw1 = inv_xy * j[0][col] + inv_yy * j[1][col] + inv_yz * j[2][col];
+      const float jw2 = inv_xz * j[0][col] + inv_yz * j[1][col] + inv_zz * j[2][col];
+      double sum = j[0][row] * jw0 + j[1][row] * jw1 + j[2][row] * jw2;
+      a[k++] = sum;
+    }
+  }
+
+  for (int i = 0; i < 21; ++i) {
+    atomicAddDouble(&sA[i], a[i]);
+  }
+  atomicAddDouble(&sB[0], b0);
+  atomicAddDouble(&sB[1], b1);
+  atomicAddDouble(&sB[2], b2);
+  atomicAddDouble(&sB[3], b3);
+  atomicAddDouble(&sB[4], b4);
+  atomicAddDouble(&sB[5], b5);
+  atomicAdd(&sInliers, 1);
+  atomicAddDouble(&sErr, static_cast<double>(rx * rx + ry * ry + rz * rz));
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    for (int i = 0; i < 21; ++i) {
+      atomicAddDouble(&A_upper[i], sA[i]);
+    }
+    for (int i = 0; i < 6; ++i) {
+      atomicAddDouble(&b_vec[i], sB[i]);
+    }
+    atomicAdd(inliers, sInliers);
+    atomicAddDouble(total_error, sErr);
+  }
+}
+
+}  // namespace
+
+CudaGICP::CudaGICP(cudaStream_t stream) : RegistrationBase(stream) {
+  CUDA_CHECK(cudaMalloc(&d_A_, sizeof(double) * 21));
+  CUDA_CHECK(cudaMalloc(&d_b_, sizeof(double) * 6));
+  CUDA_CHECK(cudaMalloc(&d_inliers_, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_error_, sizeof(double)));
+}
+
+CudaGICP::~CudaGICP() {
+  d_target_.free();
+  d_source_.free();
+  grid_dev_.free();
+  target_stats_dev_.free();
+  source_stats_dev_.free();
+  if (d_A_) CUDA_CHECK(cudaFree(d_A_));
+  if (d_b_) CUDA_CHECK(cudaFree(d_b_));
+  if (d_inliers_) CUDA_CHECK(cudaFree(d_inliers_));
+  if (d_error_) CUDA_CHECK(cudaFree(d_error_));
+}
+
+void CudaGICP::setInputTarget(const PointsSoAHost& target, float voxel_size) {
+  if (target.n != last_target_n_ ||
+      target.x.data() != last_target_x_ ||
+      target.y.data() != last_target_y_ ||
+      target.z.data() != last_target_z_) {
+    d_target_.upload(target, stream_);
+    last_target_n_ = target.n;
+    last_target_x_ = target.x.data();
+    last_target_y_ = target.y.data();
+    last_target_z_ = target.z.data();
+  }
+  grid_ready_ = false;
+  target_stats_ready_ = false;
+  if (!max_corr_set_) {
+    max_corr_distance_ = voxel_size * 2.5f;
+    max_corr_distance2_ = max_corr_distance_ * max_corr_distance_;
+  }
+  if (max_corr_distance_ > 0.0f && voxel_size > 0.0f) {
+    search_radius_ = static_cast<int>(std::ceil(max_corr_distance_ / voxel_size));
+    if (search_radius_ < 1) {
+      search_radius_ = 1;
+    }
+  }
+  grid_ready_ = buildVoxelGridIndexGPU(d_target_, voxel_size, max_corr_distance_, kMaxVoxelsLimit, &grid_dev_,
+                                       &grid_meta_, stream_);
+  if (!grid_ready_) {
+    std::fprintf(stderr, "[CudaGICP] target voxel grid too large or invalid.\n");
+    return;
+  }
+  target_stats_ready_ = buildVoxelGridStatsGPU(
+      d_target_, voxel_size, 3, 1e-3f, max_corr_distance_, kMaxVoxelsLimit, &target_stats_dev_, &target_stats_meta_,
+      stream_);
+  if (!target_stats_ready_) {
+    std::fprintf(stderr, "[CudaGICP] target voxel stats failed.\n");
+    return;
+  }
+}
+
+void CudaGICP::setMaxCorrespondenceDistance(float distance) {
+  max_corr_distance_ = distance;
+  max_corr_distance2_ = distance > 0.0f ? distance * distance : -1.0f;
+  max_corr_set_ = true;
+}
+
+void CudaGICP::setInputSource(const PointsSoAHost& source) {
+  if (source.n != last_source_n_ ||
+      source.x.data() != last_source_x_ ||
+      source.y.data() != last_source_y_ ||
+      source.z.data() != last_source_z_) {
+    d_source_.upload(source, stream_);
+    last_source_n_ = source.n;
+    last_source_x_ = source.x.data();
+    last_source_y_ = source.y.data();
+    last_source_z_ = source.z.data();
+  }
+  source_stats_ready_ = false;
+  const float voxel_size = grid_ready_ ? grid_meta_.voxel_size : 1.0f;
+  source_stats_ready_ = buildVoxelGridStatsGPU(
+      d_source_, voxel_size, 3, 1e-3f, max_corr_distance_, kMaxVoxelsLimit, &source_stats_dev_, &source_stats_meta_,
+      stream_);
+  if (!source_stats_ready_) {
+    std::fprintf(stderr, "[CudaGICP] source voxel stats failed.\n");
+    return;
+  }
+}
+
+void CudaGICP::align(const Eigen::Matrix4f& guess) {
+  if (d_target_.n == 0 || d_source_.n == 0 || !grid_ready_ || !target_stats_ready_ || !source_stats_ready_) {
+    converged_ = false;
+    final_num_iterations_ = 0;
+    final_transform_ = guess;
+    fitness_score_ = 0.0f;
+    return;
+  }
+  final_transform_ = guess;
+  converged_ = false;
+  final_num_iterations_ = 0;
+
+  for (int iter = 0; iter < max_iterations_; ++iter) {
+    CUDA_CHECK(cudaMemsetAsync(d_A_, 0, sizeof(double) * 21, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_b_, 0, sizeof(double) * 6, stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_inliers_, 0, sizeof(int), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_error_, 0, sizeof(double), stream_));
+
+    const Eigen::Matrix3f R = final_transform_.block<3,3>(0,0);
+    const Eigen::Vector3f t = final_transform_.block<3,1>(0,3);
+
+    const int threads = 256;
+    const int blocks = (d_source_.n + threads - 1) / threads;
+    gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
+        d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
+        R(0,0), R(0,1), R(0,2),
+        R(1,0), R(1,1), R(1,2),
+        R(2,0), R(2,1), R(2,2),
+        t.x(), t.y(), t.z(),
+        d_A_, d_b_, d_inliers_, d_error_);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaGetLastError());
+
+    double h_A[21] = {0.0};
+    double h_b[6] = {0.0};
+    int h_inliers = 0;
+    double h_error = 0.0;
+
+    CUDA_CHECK(cudaMemcpyAsync(h_A, d_A_, sizeof(double) * 21, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(h_b, d_b_, sizeof(double) * 6, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_error, d_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (h_inliers == 0) {
+      break;
+    }
+
+    Eigen::Matrix<double, 6, 6> A = Eigen::Matrix<double, 6, 6>::Zero();
+    Eigen::Matrix<double, 6, 1> b;
+    int k = 0;
+    for (int row = 0; row < 6; ++row) {
+      for (int col = row; col < 6; ++col) {
+        A(row, col) = h_A[k];
+        A(col, row) = h_A[k];
+        ++k;
+      }
+    }
+    for (int i = 0; i < 6; ++i) {
+      b(i) = h_b[i];
+    }
+
+    Eigen::Matrix<double, 6, 1> dx = A.ldlt().solve(-b);
+    if (!dx.allFinite()) {
+      break;
+    }
+
+    const float step_norm = static_cast<float>(dx.norm());
+    final_transform_ = se3Exp(dx.cast<float>()) * final_transform_;
+    fitness_score_ = static_cast<float>(h_error / static_cast<double>(h_inliers));
+
+    final_num_iterations_ = iter + 1;
+    if (step_norm < transformation_epsilon_) {
+      converged_ = true;
+      break;
+    }
+  }
+}
+
+}  // namespace cuda_icp_ndt
