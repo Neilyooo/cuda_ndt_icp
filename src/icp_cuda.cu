@@ -12,6 +12,20 @@ namespace cuda_icp_ndt {
 
 namespace {
 
+__device__ __forceinline__ float warpReduceSum(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, offset);
+  }
+  return v;
+}
+
+__device__ __forceinline__ int warpReduceSumInt(int v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, offset);
+  }
+  return v;
+}
+
 __device__ int flattenIndex(int ix, int iy, int iz, const int3& dims) {
   return ix + iy * dims.x + iz * dims.x * dims.y;
 }
@@ -42,132 +56,153 @@ __global__ void icp_normal_equations_kernel(
     const float tx, const float ty, const float tz,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
-  __shared__ double sA[21];
-  __shared__ double sB[6];
-  __shared__ double sErr;
+  __shared__ float sA[21];
+  __shared__ float sB[6];
+  __shared__ float sErr;
   __shared__ int sInliers;
 
   if (threadIdx.x < 21) {
-    sA[threadIdx.x] = 0.0;
+    sA[threadIdx.x] = 0.0f;
   }
   if (threadIdx.x < 6) {
-    sB[threadIdx.x] = 0.0;
+    sB[threadIdx.x] = 0.0f;
   }
   if (threadIdx.x == 0) {
-    sErr = 0.0;
+    sErr = 0.0f;
     sInliers = 0;
   }
   __syncthreads();
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= src.n) return;
+  const bool active = idx < src.n;
+  const int lane = threadIdx.x & 31;
 
-  const float sx = src.x[idx];
-  const float sy = src.y[idx];
-  const float sz = src.z[idx];
+  float a[21] = {0.0f};
+  float b[6] = {0.0f};
+  float err = 0.0f;
+  int inl = 0;
 
-  const float px = r00 * sx + r01 * sy + r02 * sz + tx;
-  const float py = r10 * sx + r11 * sy + r12 * sz + ty;
-  const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
+  if (active) {
+    const float sx = src.x[idx];
+    const float sy = src.y[idx];
+    const float sz = src.z[idx];
 
-  float3 p{px, py, pz};
-  int3 vc;
-  if (!voxelCoord(p, grid.voxel_size, grid.min_bound, grid.dims, &vc)) {
-    return;
-  }
+    const float px = r00 * sx + r01 * sy + r02 * sz + tx;
+    const float py = r10 * sx + r11 * sy + r12 * sz + ty;
+    const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
 
-  float best_dist = 1e30f;
-  int best_idx = -1;
+    float3 p{px, py, pz};
+    int3 vc;
+    if (voxelCoord(p, grid.voxel_size, grid.min_bound, grid.dims, &vc)) {
+      float best_dist = 1e30f;
+      int best_idx = -1;
 
-  for (int dz = -search_radius; dz <= search_radius; ++dz) {
-    for (int dy = -search_radius; dy <= search_radius; ++dy) {
-      for (int dx = -search_radius; dx <= search_radius; ++dx) {
-        const int nx = vc.x + dx;
-        const int ny = vc.y + dy;
-        const int nz = vc.z + dz;
-        if (nx < 0 || ny < 0 || nz < 0 || nx >= grid.dims.x || ny >= grid.dims.y || nz >= grid.dims.z) {
-          continue;
-        }
-        const int voxel_id = flattenIndex(nx, ny, nz, grid.dims);
-        const int start = grid.voxel_offsets[voxel_id];
-        const int end = grid.voxel_offsets[voxel_id + 1];
-        for (int i = start; i < end; ++i) {
-          const int tidx = grid.point_indices[i];
-          const float dxp = px - tgt.x[tidx];
-          const float dyp = py - tgt.y[tidx];
-          const float dzp = pz - tgt.z[tidx];
-          const float dist = dxp * dxp + dyp * dyp + dzp * dzp;
-          if (dist < best_dist) {
-            best_dist = dist;
-            best_idx = tidx;
+      for (int dz = -search_radius; dz <= search_radius; ++dz) {
+        for (int dy = -search_radius; dy <= search_radius; ++dy) {
+          for (int dx = -search_radius; dx <= search_radius; ++dx) {
+            const int nx = vc.x + dx;
+            const int ny = vc.y + dy;
+            const int nz = vc.z + dz;
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= grid.dims.x || ny >= grid.dims.y || nz >= grid.dims.z) {
+              continue;
+            }
+            const int voxel_id = flattenIndex(nx, ny, nz, grid.dims);
+            const int start = grid.voxel_offsets[voxel_id];
+            const int end = grid.voxel_offsets[voxel_id + 1];
+            for (int i = start; i < end; ++i) {
+              const int tidx = grid.point_indices[i];
+              const float dxp = px - tgt.x[tidx];
+              const float dyp = py - tgt.y[tidx];
+              const float dzp = pz - tgt.z[tidx];
+              const float dist = dxp * dxp + dyp * dyp + dzp * dzp;
+              if (dist < best_dist) {
+                best_dist = dist;
+                best_idx = tidx;
+              }
+            }
           }
         }
+      }
+
+      if (best_idx >= 0 && best_dist <= max_corr_distance2) {
+        const float rx = px - tgt.x[best_idx];
+        const float ry = py - tgt.y[best_idx];
+        const float rz = pz - tgt.z[best_idx];
+
+        const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
+        const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
+        const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
+        const float j03 = 0.0f, j04 =  pz, j05 = -py;
+        const float j13 = -pz, j14 = 0.0f, j15 =  px;
+        const float j23 =  py, j24 = -px, j25 = 0.0f;
+
+        const float b0 = j00 * rx + j10 * ry + j20 * rz;
+        const float b1 = j01 * rx + j11 * ry + j21 * rz;
+        const float b2 = j02 * rx + j12 * ry + j22 * rz;
+        const float b3 = j03 * rx + j13 * ry + j23 * rz;
+        const float b4 = j04 * rx + j14 * ry + j24 * rz;
+        const float b5 = j05 * rx + j15 * ry + j25 * rz;
+
+        const float j[3][6] = {
+            {j00, j01, j02, j03, j04, j05},
+            {j10, j11, j12, j13, j14, j15},
+            {j20, j21, j22, j23, j24, j25}
+        };
+
+        int k = 0;
+        for (int row = 0; row < 6; ++row) {
+          for (int col = row; col < 6; ++col) {
+            float sum = 0.0f;
+            sum += j[0][row] * j[0][col];
+            sum += j[1][row] * j[1][col];
+            sum += j[2][row] * j[2][col];
+            a[k++] = sum;
+          }
+        }
+
+        b[0] = b0;
+        b[1] = b1;
+        b[2] = b2;
+        b[3] = b3;
+        b[4] = b4;
+        b[5] = b5;
+        inl = 1;
+        err = rx * rx + ry * ry + rz * rz;
       }
     }
   }
 
-  if (best_idx < 0 || best_dist > max_corr_distance2) {
-    return;
-  }
-
-  const float rx = px - tgt.x[best_idx];
-  const float ry = py - tgt.y[best_idx];
-  const float rz = pz - tgt.z[best_idx];
-
-  const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
-  const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
-  const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
-  const float j03 = 0.0f, j04 =  pz, j05 = -py;
-  const float j13 = -pz, j14 = 0.0f, j15 =  px;
-  const float j23 =  py, j24 = -px, j25 = 0.0f;
-
-  const float b0 = j00 * rx + j10 * ry + j20 * rz;
-  const float b1 = j01 * rx + j11 * ry + j21 * rz;
-  const float b2 = j02 * rx + j12 * ry + j22 * rz;
-  const float b3 = j03 * rx + j13 * ry + j23 * rz;
-  const float b4 = j04 * rx + j14 * ry + j24 * rz;
-  const float b5 = j05 * rx + j15 * ry + j25 * rz;
-
-  const float j[3][6] = {
-      {j00, j01, j02, j03, j04, j05},
-      {j10, j11, j12, j13, j14, j15},
-      {j20, j21, j22, j23, j24, j25}
-  };
-
-  double a[21] = {0.0};
-  int k = 0;
-  for (int row = 0; row < 6; ++row) {
-    for (int col = row; col < 6; ++col) {
-      double sum = 0.0;
-      sum += j[0][row] * j[0][col];
-      sum += j[1][row] * j[1][col];
-      sum += j[2][row] * j[2][col];
-      a[k++] = sum;
+  for (int i = 0; i < 21; ++i) {
+    float val = warpReduceSum(a[i]);
+    if (lane == 0) {
+      atomicAdd(&sA[i], val);
     }
   }
-
-  for (int i = 0; i < 21; ++i) {
-    atomicAddDouble(&sA[i], a[i]);
+  for (int i = 0; i < 6; ++i) {
+    float val = warpReduceSum(b[i]);
+    if (lane == 0) {
+      atomicAdd(&sB[i], val);
+    }
   }
-  atomicAddDouble(&sB[0], b0);
-  atomicAddDouble(&sB[1], b1);
-  atomicAddDouble(&sB[2], b2);
-  atomicAddDouble(&sB[3], b3);
-  atomicAddDouble(&sB[4], b4);
-  atomicAddDouble(&sB[5], b5);
-  atomicAdd(&sInliers, 1);
-  atomicAddDouble(&sErr, static_cast<double>(rx * rx + ry * ry + rz * rz));
+  float err_val = warpReduceSum(err);
+  if (lane == 0) {
+    atomicAdd(&sErr, err_val);
+  }
+  int inl_val = warpReduceSumInt(inl);
+  if (lane == 0) {
+    atomicAdd(&sInliers, inl_val);
+  }
   __syncthreads();
 
   if (threadIdx.x == 0) {
     for (int i = 0; i < 21; ++i) {
-      atomicAddDouble(&A_upper[i], sA[i]);
+      atomicAddDouble(&A_upper[i], static_cast<double>(sA[i]));
     }
     for (int i = 0; i < 6; ++i) {
-      atomicAddDouble(&b_vec[i], sB[i]);
+      atomicAddDouble(&b_vec[i], static_cast<double>(sB[i]));
     }
     atomicAdd(inliers, sInliers);
-    atomicAddDouble(total_error, sErr);
+    atomicAddDouble(total_error, static_cast<double>(sErr));
   }
 }
 

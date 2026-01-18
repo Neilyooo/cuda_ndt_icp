@@ -10,6 +10,20 @@ namespace cuda_icp_ndt {
 
 namespace {
 
+__device__ __forceinline__ float warpReduceSum(float v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, offset);
+  }
+  return v;
+}
+
+__device__ __forceinline__ int warpReduceSumInt(int v) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_down_sync(0xffffffff, v, offset);
+  }
+  return v;
+}
+
 __device__ int flattenIndex(int ix, int iy, int iz, const int3& dims) {
   return ix + iy * dims.x + iz * dims.x * dims.y;
 }
@@ -40,167 +54,188 @@ __global__ void ndt_normal_equations_kernel(
     const float tx, const float ty, const float tz,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
-  __shared__ double sA[21];
-  __shared__ double sB[6];
-  __shared__ double sErr;
+  __shared__ float sA[21];
+  __shared__ float sB[6];
+  __shared__ float sErr;
   __shared__ int sInliers;
 
   if (threadIdx.x < 21) {
-    sA[threadIdx.x] = 0.0;
+    sA[threadIdx.x] = 0.0f;
   }
   if (threadIdx.x < 6) {
-    sB[threadIdx.x] = 0.0;
+    sB[threadIdx.x] = 0.0f;
   }
   if (threadIdx.x == 0) {
-    sErr = 0.0;
+    sErr = 0.0f;
     sInliers = 0;
   }
   __syncthreads();
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= src.n) return;
+  const bool active = idx < src.n;
+  const int lane = threadIdx.x & 31;
 
-  const float sx = src.x[idx];
-  const float sy = src.y[idx];
-  const float sz = src.z[idx];
+  float a[21] = {0.0f};
+  float b[6] = {0.0f};
+  float err = 0.0f;
+  int inl = 0;
 
-  const float px = r00 * sx + r01 * sy + r02 * sz + tx;
-  const float py = r10 * sx + r11 * sy + r12 * sz + ty;
-  const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
+  if (active) {
+    const float sx = src.x[idx];
+    const float sy = src.y[idx];
+    const float sz = src.z[idx];
 
-  float3 p{px, py, pz};
-  int3 vc;
-  if (!voxelCoord(p, stats.voxel_size, stats.min_bound, stats.dims, &vc)) {
-    return;
-  }
-  int best_voxel = -1;
-  float best_maha = 1e30f;
+    const float px = r00 * sx + r01 * sy + r02 * sz + tx;
+    const float py = r10 * sx + r11 * sy + r12 * sz + ty;
+    const float pz = r20 * sx + r21 * sy + r22 * sz + tz;
 
-  for (int dz = -search_radius; dz <= search_radius; ++dz) {
-    for (int dy = -search_radius; dy <= search_radius; ++dy) {
-      for (int dx = -search_radius; dx <= search_radius; ++dx) {
-        const int nx = vc.x + dx;
-        const int ny = vc.y + dy;
-        const int nz = vc.z + dz;
-        if (nx < 0 || ny < 0 || nz < 0 || nx >= stats.dims.x || ny >= stats.dims.y || nz >= stats.dims.z) {
-          continue;
+    float3 p{px, py, pz};
+    int3 vc;
+    if (voxelCoord(p, stats.voxel_size, stats.min_bound, stats.dims, &vc)) {
+      int best_voxel = -1;
+      float best_maha = 1e30f;
+
+      for (int dz = -search_radius; dz <= search_radius; ++dz) {
+        for (int dy = -search_radius; dy <= search_radius; ++dy) {
+          for (int dx = -search_radius; dx <= search_radius; ++dx) {
+            const int nx = vc.x + dx;
+            const int ny = vc.y + dy;
+            const int nz = vc.z + dz;
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= stats.dims.x || ny >= stats.dims.y || nz >= stats.dims.z) {
+              continue;
+            }
+            const int voxel_id = flattenIndex(nx, ny, nz, stats.dims);
+            if (stats.count[voxel_id] < min_points_per_voxel) {
+              continue;
+            }
+            const float mx = stats.mean_x[voxel_id];
+            const float my = stats.mean_y[voxel_id];
+            const float mz = stats.mean_z[voxel_id];
+
+            const float inv_xx = stats.inv_xx[voxel_id];
+            const float inv_xy = stats.inv_xy[voxel_id];
+            const float inv_xz = stats.inv_xz[voxel_id];
+            const float inv_yy = stats.inv_yy[voxel_id];
+            const float inv_yz = stats.inv_yz[voxel_id];
+            const float inv_zz = stats.inv_zz[voxel_id];
+
+            const float rx = px - mx;
+            const float ry = py - my;
+            const float rz = pz - mz;
+            const float euclid2 = rx * rx + ry * ry + rz * rz;
+            if (euclid2 > max_corr_distance2) {
+              continue;
+            }
+            const float q0 = inv_xx * rx + inv_xy * ry + inv_xz * rz;
+            const float q1 = inv_xy * rx + inv_yy * ry + inv_yz * rz;
+            const float q2 = inv_xz * rx + inv_yz * ry + inv_zz * rz;
+            const float maha = rx * q0 + ry * q1 + rz * q2;
+            if (maha < best_maha) {
+              best_maha = maha;
+              best_voxel = voxel_id;
+            }
+          }
         }
-        const int voxel_id = flattenIndex(nx, ny, nz, stats.dims);
-        if (stats.count[voxel_id] < min_points_per_voxel) {
-          continue;
-        }
-        const float mx = stats.mean_x[voxel_id];
-        const float my = stats.mean_y[voxel_id];
-        const float mz = stats.mean_z[voxel_id];
+      }
 
-        const float inv_xx = stats.inv_xx[voxel_id];
-        const float inv_xy = stats.inv_xy[voxel_id];
-        const float inv_xz = stats.inv_xz[voxel_id];
-        const float inv_yy = stats.inv_yy[voxel_id];
-        const float inv_yz = stats.inv_yz[voxel_id];
-        const float inv_zz = stats.inv_zz[voxel_id];
+      if (best_voxel >= 0) {
+        const float mx = stats.mean_x[best_voxel];
+        const float my = stats.mean_y[best_voxel];
+        const float mz = stats.mean_z[best_voxel];
+
+        const float inv_xx = stats.inv_xx[best_voxel];
+        const float inv_xy = stats.inv_xy[best_voxel];
+        const float inv_xz = stats.inv_xz[best_voxel];
+        const float inv_yy = stats.inv_yy[best_voxel];
+        const float inv_yz = stats.inv_yz[best_voxel];
+        const float inv_zz = stats.inv_zz[best_voxel];
 
         const float rx = px - mx;
         const float ry = py - my;
         const float rz = pz - mz;
-        const float euclid2 = rx * rx + ry * ry + rz * rz;
-        if (euclid2 > max_corr_distance2) {
-          continue;
+        const float maha = best_maha;
+        const float weight = expf(-0.5f * maha);
+
+        const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
+        const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
+        const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
+        const float j03 = 0.0f, j04 =  pz, j05 = -py;
+        const float j13 = -pz, j14 = 0.0f, j15 =  px;
+        const float j23 =  py, j24 = -px, j25 = 0.0f;
+
+        const float wr0 = (inv_xx * rx + inv_xy * ry + inv_xz * rz) * weight;
+        const float wr1 = (inv_xy * rx + inv_yy * ry + inv_yz * rz) * weight;
+        const float wr2 = (inv_xz * rx + inv_yz * ry + inv_zz * rz) * weight;
+
+        const float b0 = j00 * wr0 + j10 * wr1 + j20 * wr2;
+        const float b1 = j01 * wr0 + j11 * wr1 + j21 * wr2;
+        const float b2 = j02 * wr0 + j12 * wr1 + j22 * wr2;
+        const float b3 = j03 * wr0 + j13 * wr1 + j23 * wr2;
+        const float b4 = j04 * wr0 + j14 * wr1 + j24 * wr2;
+        const float b5 = j05 * wr0 + j15 * wr1 + j25 * wr2;
+
+        const float j[3][6] = {
+            {j00, j01, j02, j03, j04, j05},
+            {j10, j11, j12, j13, j14, j15},
+            {j20, j21, j22, j23, j24, j25}
+        };
+
+        int k = 0;
+        for (int row = 0; row < 6; ++row) {
+          for (int col = row; col < 6; ++col) {
+            const float jw0 = inv_xx * j[0][col] + inv_xy * j[1][col] + inv_xz * j[2][col];
+            const float jw1 = inv_xy * j[0][col] + inv_yy * j[1][col] + inv_yz * j[2][col];
+            const float jw2 = inv_xz * j[0][col] + inv_yz * j[1][col] + inv_zz * j[2][col];
+            float sum = (j[0][row] * jw0 + j[1][row] * jw1 + j[2][row] * jw2) * weight;
+            a[k++] = sum;
+          }
         }
-        const float q0 = inv_xx * rx + inv_xy * ry + inv_xz * rz;
-        const float q1 = inv_xy * rx + inv_yy * ry + inv_yz * rz;
-        const float q2 = inv_xz * rx + inv_yz * ry + inv_zz * rz;
-        const float maha = rx * q0 + ry * q1 + rz * q2;
-        if (maha < best_maha) {
-          best_maha = maha;
-          best_voxel = voxel_id;
-        }
+
+        b[0] = b0;
+        b[1] = b1;
+        b[2] = b2;
+        b[3] = b3;
+        b[4] = b4;
+        b[5] = b5;
+        inl = 1;
+        err = maha;
       }
     }
   }
 
-  if (best_voxel < 0) {
-    return;
-  }
-
-  const float mx = stats.mean_x[best_voxel];
-  const float my = stats.mean_y[best_voxel];
-  const float mz = stats.mean_z[best_voxel];
-
-  const float inv_xx = stats.inv_xx[best_voxel];
-  const float inv_xy = stats.inv_xy[best_voxel];
-  const float inv_xz = stats.inv_xz[best_voxel];
-  const float inv_yy = stats.inv_yy[best_voxel];
-  const float inv_yz = stats.inv_yz[best_voxel];
-  const float inv_zz = stats.inv_zz[best_voxel];
-
-  const float rx = px - mx;
-  const float ry = py - my;
-  const float rz = pz - mz;
-  const float maha = best_maha;
-  const float weight = expf(-0.5f * maha);
-
-  const float j00 = 1.0f, j01 = 0.0f, j02 = 0.0f;
-  const float j10 = 0.0f, j11 = 1.0f, j12 = 0.0f;
-  const float j20 = 0.0f, j21 = 0.0f, j22 = 1.0f;
-  const float j03 = 0.0f, j04 =  pz, j05 = -py;
-  const float j13 = -pz, j14 = 0.0f, j15 =  px;
-  const float j23 =  py, j24 = -px, j25 = 0.0f;
-
-  const float wr0 = (inv_xx * rx + inv_xy * ry + inv_xz * rz) * weight;
-  const float wr1 = (inv_xy * rx + inv_yy * ry + inv_yz * rz) * weight;
-  const float wr2 = (inv_xz * rx + inv_yz * ry + inv_zz * rz) * weight;
-
-  const float b0 = j00 * wr0 + j10 * wr1 + j20 * wr2;
-  const float b1 = j01 * wr0 + j11 * wr1 + j21 * wr2;
-  const float b2 = j02 * wr0 + j12 * wr1 + j22 * wr2;
-  const float b3 = j03 * wr0 + j13 * wr1 + j23 * wr2;
-  const float b4 = j04 * wr0 + j14 * wr1 + j24 * wr2;
-  const float b5 = j05 * wr0 + j15 * wr1 + j25 * wr2;
-
-  const float j[3][6] = {
-      {j00, j01, j02, j03, j04, j05},
-      {j10, j11, j12, j13, j14, j15},
-      {j20, j21, j22, j23, j24, j25}
-  };
-
-  double a[21] = {0.0};
-  int k = 0;
-  for (int row = 0; row < 6; ++row) {
-    for (int col = row; col < 6; ++col) {
-      const float jw0 = inv_xx * j[0][col] + inv_xy * j[1][col] + inv_xz * j[2][col];
-      const float jw1 = inv_xy * j[0][col] + inv_yy * j[1][col] + inv_yz * j[2][col];
-      const float jw2 = inv_xz * j[0][col] + inv_yz * j[1][col] + inv_zz * j[2][col];
-      double sum = (j[0][row] * jw0 + j[1][row] * jw1 + j[2][row] * jw2) * weight;
-      a[k++] = sum;
+  for (int i = 0; i < 21; ++i) {
+    float val = warpReduceSum(a[i]);
+    if (lane == 0) {
+      atomicAdd(&sA[i], val);
     }
   }
-
-  for (int i = 0; i < 21; ++i) {
-    atomicAddDouble(&sA[i], a[i]);
+  for (int i = 0; i < 6; ++i) {
+    float val = warpReduceSum(b[i]);
+    if (lane == 0) {
+      atomicAdd(&sB[i], val);
+    }
   }
-  atomicAddDouble(&sB[0], b0);
-  atomicAddDouble(&sB[1], b1);
-  atomicAddDouble(&sB[2], b2);
-  atomicAddDouble(&sB[3], b3);
-  atomicAddDouble(&sB[4], b4);
-  atomicAddDouble(&sB[5], b5);
-  atomicAdd(&sInliers, 1);
-  atomicAddDouble(&sErr, static_cast<double>(maha));
+  float err_val = warpReduceSum(err);
+  if (lane == 0) {
+    atomicAdd(&sErr, err_val);
+  }
+  int inl_val = warpReduceSumInt(inl);
+  if (lane == 0) {
+    atomicAdd(&sInliers, inl_val);
+  }
   __syncthreads();
 
   if (threadIdx.x == 0) {
     for (int i = 0; i < 21; ++i) {
-      atomicAddDouble(&A_upper[i], sA[i]);
+      atomicAddDouble(&A_upper[i], static_cast<double>(sA[i]));
     }
     for (int i = 0; i < 6; ++i) {
-      atomicAddDouble(&b_vec[i], sB[i]);
+      atomicAddDouble(&b_vec[i], static_cast<double>(sB[i]));
     }
     atomicAdd(inliers, sInliers);
-    atomicAddDouble(total_error, sErr);
+    atomicAddDouble(total_error, static_cast<double>(sErr));
   }
 }
-
 }  // namespace
 
 CudaNDT::CudaNDT(cudaStream_t stream) : RegistrationBase(stream) {
