@@ -1,6 +1,12 @@
 #pragma once
 
+#include <memory>
+
 #include "ndt_gpu/Registration.h"
+
+namespace cuda_icp_ndt {
+class CudaICP;
+}
 
 namespace gpu {
 
@@ -25,6 +31,7 @@ protected:
 private:
   float resolution_ = 1.0f;
   float fitness_score_ = 0.0f;
+  std::unique_ptr<cuda_icp_ndt::CudaICP> icp_;
 };
 
 }  // namespace gpu

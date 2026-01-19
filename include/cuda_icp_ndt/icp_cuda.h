@@ -16,6 +16,7 @@ public:
   void setInputSource(const PointsSoAHost& source);
 
   void setMaxCorrespondenceDistance(float distance);
+  void setUseVoxelLikelihood(bool enable);
 
   void align(const Eigen::Matrix4f& guess);
 
@@ -27,6 +28,9 @@ private:
   VoxelGridIndexMeta grid_meta_;
   VoxelGridIndexDevice grid_dev_;
   bool grid_ready_ = false;
+  VoxelGridIndexMeta stats_meta_;
+  VoxelGridStatsDevice stats_dev_;
+  bool stats_ready_ = false;
   const float* last_target_x_ = nullptr;
   const float* last_target_y_ = nullptr;
   const float* last_target_z_ = nullptr;
@@ -40,6 +44,10 @@ private:
   float max_corr_distance2_ = -1.0f;
   bool max_corr_set_ = false;
   int search_radius_ = 1;
+  float voxel_size_ = 1.0f;
+  bool use_voxel_likelihood_ = false;
+  int min_points_per_voxel_ = 3;
+  bool stats_rebuild_ = false;
 
   double* d_A_ = nullptr;
   double* d_b_ = nullptr;
@@ -47,8 +55,17 @@ private:
   double* d_error_ = nullptr;
   float* d_transform_ = nullptr;
   float* d_step_norm_ = nullptr;
+  int* d_status_ = nullptr;
+  int* d_final_iter_ = nullptr;
+  int* d_final_inliers_ = nullptr;
+  double* d_final_error_ = nullptr;
 
   float fitness_score_ = 0.0f;
+  bool own_stream_ = false;
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t graph_exec_ = nullptr;
+  bool graph_dirty_ = true;
+  int graph_iterations_ = -1;
 };
 
 }  // namespace cuda_icp_ndt

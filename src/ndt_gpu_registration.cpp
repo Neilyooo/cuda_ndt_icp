@@ -31,6 +31,22 @@ int GRegistration::getMaximumIterations() const {
   return max_iterations_;
 }
 
+void GRegistration::setUseCudaGraph(bool enable) {
+  use_cuda_graph_ = enable;
+}
+
+bool GRegistration::getUseCudaGraph() const {
+  return use_cuda_graph_;
+}
+
+void GRegistration::setUseVoxelLikelihood(bool enable) {
+  use_voxel_likelihood_ = enable;
+}
+
+bool GRegistration::getUseVoxelLikelihood() const {
+  return use_voxel_likelihood_;
+}
+
 Eigen::Matrix<float, 4, 4> GRegistration::getFinalTransformation() const {
   return final_transformation_;
 }

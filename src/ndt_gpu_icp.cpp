@@ -46,34 +46,44 @@ void GIterativeClosestPoint::setInputTarget(pcl::PointCloud<pcl::PointXYZ>::Ptr&
 }
 
 void GIterativeClosestPoint::computeTransformation(const Eigen::Matrix<float, 4, 4>& guess) {
-  cuda_icp_ndt::CudaICP icp(stream_);
-  icp.setMaximumIterations(max_iterations_);
-  icp.setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  if (!icp_) {
+    icp_ = std::make_unique<cuda_icp_ndt::CudaICP>(stream_);
+  }
+  icp_->setMaximumIterations(max_iterations_);
+  icp_->setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  icp_->setUseCudaGraph(use_cuda_graph_);
+  icp_->setUseVoxelLikelihood(use_voxel_likelihood_);
   const auto target_soa = convertSoA(target_);
   const auto source_soa = convertSoA(source_);
   Eigen::Matrix4f current_guess = guess;
   const float scales[3] = {4.0f, 2.0f, 1.0f};
   for (float scale : scales) {
+    if (use_cuda_graph_ && scale != 1.0f) {
+      continue;
+    }
     const float res = resolution_ * scale;
     const float max_corr = res * 2.5f;
     if (target_.n > 0) {
-      icp.setMaxCorrespondenceDistance(max_corr);
-      icp.setInputTarget(target_soa, res);
+      icp_->setMaxCorrespondenceDistance(max_corr);
+      icp_->setInputTarget(target_soa, res);
     }
     if (source_.n > 0) {
-      icp.setInputSource(source_soa);
+      icp_->setInputSource(source_soa);
     }
-    icp.align(current_guess);
-    if (icp.getFinalNumIteration() == 0) {
+    icp_->align(current_guess);
+    if (icp_->getFinalNumIteration() == 0) {
       continue;
     }
-    current_guess = icp.getFinalTransformation();
+    current_guess = icp_->getFinalTransformation();
+    if (use_cuda_graph_) {
+      break;
+    }
   }
 
-  final_transformation_ = icp.getFinalTransformation();
-  nr_iterations_ = icp.getFinalNumIteration();
-  converged_ = icp.hasConverged();
-  fitness_score_ = icp.getFitnessScore();
+  final_transformation_ = icp_->getFinalTransformation();
+  nr_iterations_ = icp_->getFinalNumIteration();
+  converged_ = icp_->hasConverged();
+  fitness_score_ = icp_->getFitnessScore();
 }
 
 }  // namespace gpu

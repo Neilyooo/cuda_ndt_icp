@@ -1,6 +1,12 @@
 #pragma once
 
+#include <memory>
+
 #include "ndt_gpu/Registration.h"
+
+namespace cuda_icp_ndt {
+class CudaNDT;
+}
 
 namespace gpu {
 
@@ -33,6 +39,7 @@ private:
   float resolution_ = 1.0f;
   double outlier_ratio_ = 0.55;
   double transformation_probability_ = 0.0;
+  std::unique_ptr<cuda_icp_ndt::CudaNDT> ndt_;
 };
 
 }  // namespace gpu

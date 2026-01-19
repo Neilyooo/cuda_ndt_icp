@@ -125,7 +125,12 @@ __global__ void ndt_normal_equations_kernel(
     const float max_corr_distance2,
     const int search_radius,
     const float* transform,
+    const int* status,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
+
+  if (status && *status != 0) {
+    return;
+  }
 
   __shared__ float sA[21];
   __shared__ float sB[6];
@@ -401,15 +406,130 @@ __global__ void ndt_solve_update_kernel(const double* A_upper,
     transform[i] = updated[i];
   }
 }
+
+__global__ void ndt_solve_update_graph_kernel(const double* A_upper,
+                                             const double* b_vec,
+                                             const int* inliers,
+                                             const double* total_error,
+                                             int* status,
+                                             int iter_index,
+                                             float epsilon,
+                                             float* transform,
+                                             float* step_norm,
+                                             int* final_inliers,
+                                             double* final_error,
+                                             int* final_iter) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  if (*status != 0) {
+    return;
+  }
+  if (*inliers <= 0) {
+    if (atomicCAS(status, 0, 2) == 0) {
+      *final_iter = iter_index + 1;
+      *final_inliers = 0;
+      *final_error = 0.0;
+    }
+    *step_norm = 0.0f;
+    return;
+  }
+
+  double A[6][7];
+  int k = 0;
+  for (int row = 0; row < 6; ++row) {
+    for (int col = row; col < 6; ++col) {
+      const double v = A_upper[k++];
+      A[row][col] = v;
+      A[col][row] = v;
+    }
+  }
+  for (int i = 0; i < 6; ++i) {
+    A[i][6] = -b_vec[i];
+  }
+  const double lambda = 1e-3;
+  for (int i = 0; i < 6; ++i) {
+    A[i][i] += lambda;
+  }
+
+  for (int col = 0; col < 6; ++col) {
+    int pivot = col;
+    double max_val = fabs(A[col][col]);
+    for (int row = col + 1; row < 6; ++row) {
+      const double v = fabs(A[row][col]);
+      if (v > max_val) {
+        max_val = v;
+        pivot = row;
+      }
+    }
+    if (max_val < 1e-12) {
+      if (atomicCAS(status, 0, 2) == 0) {
+        *final_iter = iter_index + 1;
+        *final_inliers = *inliers;
+        *final_error = *total_error;
+      }
+      *step_norm = 0.0f;
+      return;
+    }
+    if (pivot != col) {
+      for (int j = col; j < 7; ++j) {
+        double tmp = A[col][j];
+        A[col][j] = A[pivot][j];
+        A[pivot][j] = tmp;
+      }
+    }
+    const double inv = 1.0 / A[col][col];
+    for (int j = col; j < 7; ++j) {
+      A[col][j] *= inv;
+    }
+    for (int row = 0; row < 6; ++row) {
+      if (row == col) continue;
+      const double factor = A[row][col];
+      for (int j = col; j < 7; ++j) {
+        A[row][j] -= factor * A[col][j];
+      }
+    }
+  }
+
+  float dx[6];
+  float norm2 = 0.0f;
+  for (int i = 0; i < 6; ++i) {
+    dx[i] = static_cast<float>(A[i][6]);
+    norm2 += dx[i] * dx[i];
+  }
+  *step_norm = sqrtf(norm2);
+
+  float delta[16];
+  se3Exp(dx, delta);
+  float updated[16];
+  matMul4x4(delta, transform, updated);
+  for (int i = 0; i < 16; ++i) {
+    transform[i] = updated[i];
+  }
+
+  if (norm2 < epsilon * epsilon) {
+    if (atomicCAS(status, 0, 1) == 0) {
+      *final_iter = iter_index + 1;
+      *final_inliers = *inliers;
+      *final_error = *total_error;
+    }
+  }
+}
 }  // namespace
 
 CudaNDT::CudaNDT(cudaStream_t stream) : RegistrationBase(stream) {
+  if (!stream_) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+    own_stream_ = true;
+  }
   CUDA_CHECK(cudaMalloc(&d_A_, sizeof(double) * 21));
   CUDA_CHECK(cudaMalloc(&d_b_, sizeof(double) * 6));
   CUDA_CHECK(cudaMalloc(&d_inliers_, sizeof(int)));
   CUDA_CHECK(cudaMalloc(&d_error_, sizeof(double)));
   CUDA_CHECK(cudaMalloc(&d_transform_, sizeof(float) * 16));
   CUDA_CHECK(cudaMalloc(&d_step_norm_, sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_status_, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_final_iter_, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_final_inliers_, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&d_final_error_, sizeof(double)));
 }
 
 CudaNDT::~CudaNDT() {
@@ -422,6 +542,15 @@ CudaNDT::~CudaNDT() {
   if (d_error_) CUDA_CHECK(cudaFree(d_error_));
   if (d_transform_) CUDA_CHECK(cudaFree(d_transform_));
   if (d_step_norm_) CUDA_CHECK(cudaFree(d_step_norm_));
+  if (d_status_) CUDA_CHECK(cudaFree(d_status_));
+  if (d_final_iter_) CUDA_CHECK(cudaFree(d_final_iter_));
+  if (d_final_inliers_) CUDA_CHECK(cudaFree(d_final_inliers_));
+  if (d_final_error_) CUDA_CHECK(cudaFree(d_final_error_));
+  if (graph_exec_) CUDA_CHECK(cudaGraphExecDestroy(graph_exec_));
+  if (graph_) CUDA_CHECK(cudaGraphDestroy(graph_));
+  if (own_stream_ && stream_) {
+    CUDA_CHECK(cudaStreamDestroy(stream_));
+  }
 }
 
 void CudaNDT::setInputTarget(const PointsSoAHost& target,
@@ -451,16 +580,19 @@ void CudaNDT::setInputTarget(const PointsSoAHost& target,
     std::fprintf(stderr, "[CudaNDT] target voxel stats failed.\n");
     return;
   }
+  graph_dirty_ = true;
 }
 
 void CudaNDT::setMaxCorrespondenceDistance(float distance) {
   max_corr_distance_ = distance;
   max_corr_distance2_ = distance > 0.0f ? distance * distance : -1.0f;
   max_corr_set_ = true;
+  graph_dirty_ = true;
 }
 
 void CudaNDT::setSearchRadius(int radius) {
   search_radius_ = radius < 1 ? 1 : radius;
+  graph_dirty_ = true;
 }
 
 void CudaNDT::setInputSource(const PointsSoAHost& source) {
@@ -474,6 +606,7 @@ void CudaNDT::setInputSource(const PointsSoAHost& source) {
     last_source_y_ = source.y.data();
     last_source_z_ = source.z.data();
   }
+  graph_dirty_ = true;
 }
 
 void CudaNDT::align(const Eigen::Matrix4f& guess) {
@@ -490,6 +623,85 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
   final_num_iterations_ = 0;
   bool expanded_once = false;
 
+  if (use_cuda_graph_) {
+    if (graph_dirty_ || graph_iterations_ != max_iterations_ || !graph_exec_) {
+      if (graph_exec_) {
+        CUDA_CHECK(cudaGraphExecDestroy(graph_exec_));
+        graph_exec_ = nullptr;
+      }
+      if (graph_) {
+        CUDA_CHECK(cudaGraphDestroy(graph_));
+        graph_ = nullptr;
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+      for (int iter = 0; iter < max_iterations_; ++iter) {
+        CUDA_CHECK(cudaMemsetAsync(d_A_, 0, sizeof(double) * 21, stream_));
+        CUDA_CHECK(cudaMemsetAsync(d_b_, 0, sizeof(double) * 6, stream_));
+        CUDA_CHECK(cudaMemsetAsync(d_inliers_, 0, sizeof(int), stream_));
+        CUDA_CHECK(cudaMemsetAsync(d_error_, 0, sizeof(double), stream_));
+
+        const int threads = 256;
+        const int blocks = (d_source_.n + threads - 1) / threads;
+        ndt_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
+            d_source_, stats_dev_, min_points_per_voxel_, max_corr_distance2_, search_radius_,
+            d_transform_, d_status_,
+            d_A_, d_b_, d_inliers_, d_error_);
+        ndt_solve_update_graph_kernel<<<1, 1, 0, stream_>>>(
+            d_A_, d_b_, d_inliers_, d_error_, d_status_, iter, transformation_epsilon_, d_transform_, d_step_norm_,
+            d_final_inliers_, d_final_error_, d_final_iter_);
+      }
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &graph_));
+      CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
+      graph_iterations_ = max_iterations_;
+      graph_dirty_ = false;
+    }
+
+    CUDA_CHECK(cudaMemsetAsync(d_status_, 0, sizeof(int), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_final_iter_, 0, sizeof(int), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_final_inliers_, 0, sizeof(int), stream_));
+    CUDA_CHECK(cudaMemsetAsync(d_final_error_, 0, sizeof(double), stream_));
+
+    CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    int h_status = 0;
+    int h_final_iter = 0;
+    int h_final_inliers = 0;
+    double h_final_error = 0.0;
+    int h_inliers = 0;
+    double h_error = 0.0;
+
+    CUDA_CHECK(cudaMemcpyAsync(&h_status, d_status_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_final_iter, d_final_iter_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_final_inliers, d_final_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_final_error, d_final_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&h_error, d_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(final_transform_.data(), d_transform_, sizeof(float) * 16,
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    if (h_status == 1) {
+      converged_ = true;
+      final_num_iterations_ = h_final_iter;
+      transformation_probability_ = h_final_inliers > 0
+                                        ? static_cast<float>(std::exp(-0.5 * (h_final_error / h_final_inliers)))
+                                        : 0.0f;
+    } else if (h_status == 2) {
+      converged_ = false;
+      final_num_iterations_ = h_final_iter;
+      transformation_probability_ = 0.0f;
+    } else {
+      converged_ = false;
+      final_num_iterations_ = max_iterations_;
+      transformation_probability_ = h_inliers > 0
+                                        ? static_cast<float>(std::exp(-0.5 * (h_error / h_inliers)))
+                                        : 0.0f;
+    }
+    return;
+  }
+
   for (int iter = 0; iter < max_iterations_; ++iter) {
     CUDA_CHECK(cudaMemsetAsync(d_A_, 0, sizeof(double) * 21, stream_));
     CUDA_CHECK(cudaMemsetAsync(d_b_, 0, sizeof(double) * 6, stream_));
@@ -500,7 +712,7 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
     const int blocks = (d_source_.n + threads - 1) / threads;
     ndt_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
         d_source_, stats_dev_, min_points_per_voxel_, max_corr_distance2_, search_radius_,
-        d_transform_,
+        d_transform_, nullptr,
         d_A_, d_b_, d_inliers_, d_error_);
     CUDA_CHECK(cudaGetLastError());
 

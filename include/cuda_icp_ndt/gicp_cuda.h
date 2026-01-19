@@ -16,6 +16,7 @@ public:
   void setInputSource(const PointsSoAHost& source);
 
   void setMaxCorrespondenceDistance(float distance);
+  void setUseVoxelLikelihood(bool enable);
 
   void align(const Eigen::Matrix4f& guess);
 
@@ -41,6 +42,7 @@ private:
   float max_corr_distance2_ = -1.0f;
   bool max_corr_set_ = false;
   int search_radius_ = 1;
+  bool use_voxel_likelihood_ = false;
 
   VoxelGridIndexMeta target_stats_meta_;
   VoxelGridIndexMeta source_stats_meta_;
@@ -55,8 +57,17 @@ private:
   double* d_error_ = nullptr;
   float* d_transform_ = nullptr;
   float* d_step_norm_ = nullptr;
+  int* d_status_ = nullptr;
+  int* d_final_iter_ = nullptr;
+  int* d_final_inliers_ = nullptr;
+  double* d_final_error_ = nullptr;
 
   float fitness_score_ = 0.0f;
+  bool own_stream_ = false;
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t graph_exec_ = nullptr;
+  bool graph_dirty_ = true;
+  int graph_iterations_ = -1;
 };
 
 }  // namespace cuda_icp_ndt

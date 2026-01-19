@@ -18,6 +18,9 @@ public:
   void setTransformationEpsilon(float eps) { transformation_epsilon_ = eps; }
   float getTransformationEpsilon() const { return transformation_epsilon_; }
 
+  void setUseCudaGraph(bool enable) { use_cuda_graph_ = enable; }
+  bool getUseCudaGraph() const { return use_cuda_graph_; }
+
   Eigen::Matrix4f getFinalTransformation() const { return final_transform_; }
   int getFinalNumIteration() const { return final_num_iterations_; }
   bool hasConverged() const { return converged_; }
@@ -27,7 +30,8 @@ public:
 protected:
   cudaStream_t stream_ = nullptr;
   int max_iterations_ = 20;
-  float transformation_epsilon_ = 1e-4f;
+  float transformation_epsilon_ = 1e-3f;
+  bool use_cuda_graph_ = false;
   bool converged_ = false;
   int final_num_iterations_ = 0;
   Eigen::Matrix<float, 4, 4, Eigen::DontAlign> final_transform_ =

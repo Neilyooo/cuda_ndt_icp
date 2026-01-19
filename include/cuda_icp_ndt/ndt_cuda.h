@@ -52,9 +52,18 @@ private:
   double* d_error_ = nullptr;
   float* d_transform_ = nullptr;
   float* d_step_norm_ = nullptr;
+  int* d_status_ = nullptr;
+  int* d_final_iter_ = nullptr;
+  int* d_final_inliers_ = nullptr;
+  double* d_final_error_ = nullptr;
 
   int min_points_per_voxel_ = 6;
   float transformation_probability_ = 0.0f;
+  bool own_stream_ = false;
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t graph_exec_ = nullptr;
+  bool graph_dirty_ = true;
+  int graph_iterations_ = -1;
 };
 
 }  // namespace cuda_icp_ndt

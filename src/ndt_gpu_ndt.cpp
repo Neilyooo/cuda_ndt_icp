@@ -66,14 +66,20 @@ void GNormalDistributionsTransform::setInputTarget(pcl::PointCloud<pcl::PointXYZ
 }
 
 void GNormalDistributionsTransform::computeTransformation(const Eigen::Matrix<float, 4, 4>& guess) {
-  cuda_icp_ndt::CudaNDT ndt(stream_);
-  ndt.setMaximumIterations(max_iterations_);
-  ndt.setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  if (!ndt_) {
+    ndt_ = std::make_unique<cuda_icp_ndt::CudaNDT>(stream_);
+  }
+  ndt_->setMaximumIterations(max_iterations_);
+  ndt_->setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  ndt_->setUseCudaGraph(use_cuda_graph_);
   const auto target_soa = convertSoA(target_);
   const auto source_soa = convertSoA(source_);
   Eigen::Matrix4f current_guess = guess;
   const float scales[3] = {4.0f, 2.0f, 1.0f};
   for (float scale : scales) {
+    if (use_cuda_graph_ && scale != 1.0f) {
+      continue;
+    }
     const float res = resolution_ * scale;
     const float max_corr = res * 6.0f;
     const int min_points = scale >= 2.0f ? 1 : 3;
@@ -82,24 +88,27 @@ void GNormalDistributionsTransform::computeTransformation(const Eigen::Matrix<fl
       search_radius = 1;
     }
     if (target_.n > 0) {
-      ndt.setMaxCorrespondenceDistance(max_corr);
-      ndt.setSearchRadius(search_radius);
-      ndt.setInputTarget(target_soa, res, min_points);
+      ndt_->setMaxCorrespondenceDistance(max_corr);
+      ndt_->setSearchRadius(search_radius);
+      ndt_->setInputTarget(target_soa, res, min_points);
     }
     if (source_.n > 0) {
-      ndt.setInputSource(source_soa);
+      ndt_->setInputSource(source_soa);
     }
-    ndt.align(current_guess);
-    if (ndt.getFinalNumIteration() == 0) {
+    ndt_->align(current_guess);
+    if (ndt_->getFinalNumIteration() == 0) {
       continue;
     }
-    current_guess = ndt.getFinalTransformation();
+    current_guess = ndt_->getFinalTransformation();
+    if (use_cuda_graph_) {
+      break;
+    }
   }
 
-  final_transformation_ = ndt.getFinalTransformation();
-  nr_iterations_ = ndt.getFinalNumIteration();
-  converged_ = ndt.hasConverged();
-  transformation_probability_ = ndt.getTransformationProbability();
+  final_transformation_ = ndt_->getFinalTransformation();
+  nr_iterations_ = ndt_->getFinalNumIteration();
+  converged_ = ndt_->hasConverged();
+  transformation_probability_ = ndt_->getTransformationProbability();
 }
 
 }  // namespace gpu

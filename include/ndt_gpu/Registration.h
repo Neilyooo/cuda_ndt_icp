@@ -25,6 +25,11 @@ public:
   void setMaximumIterations(int max_itr);
   int getMaximumIterations() const;
 
+  void setUseCudaGraph(bool enable);
+  bool getUseCudaGraph() const;
+  void setUseVoxelLikelihood(bool enable);
+  bool getUseVoxelLikelihood() const;
+
   Eigen::Matrix<float, 4, 4> getFinalTransformation() const;
   int getFinalNumIteration() const;
   bool hasConverged() const;
@@ -48,6 +53,8 @@ protected:
   cudaStream_t stream_ = nullptr;
   double transformation_epsilon_ = 1e-4;
   int max_iterations_ = 20;
+  bool use_cuda_graph_ = false;
+  bool use_voxel_likelihood_ = false;
   bool converged_ = false;
   int nr_iterations_ = 0;
   Eigen::Matrix<float, 4, 4, Eigen::DontAlign> final_transformation_ =

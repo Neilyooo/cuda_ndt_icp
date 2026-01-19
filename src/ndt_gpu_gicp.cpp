@@ -45,34 +45,44 @@ void GGeneralizedIterativeClosestPoint::setInputTarget(pcl::PointCloud<pcl::Poin
 }
 
 void GGeneralizedIterativeClosestPoint::computeTransformation(const Eigen::Matrix<float, 4, 4>& guess) {
-  cuda_icp_ndt::CudaGICP gicp(stream_);
-  gicp.setMaximumIterations(max_iterations_);
-  gicp.setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  if (!gicp_) {
+    gicp_ = std::make_unique<cuda_icp_ndt::CudaGICP>(stream_);
+  }
+  gicp_->setMaximumIterations(max_iterations_);
+  gicp_->setTransformationEpsilon(static_cast<float>(transformation_epsilon_));
+  gicp_->setUseCudaGraph(use_cuda_graph_);
+  gicp_->setUseVoxelLikelihood(use_voxel_likelihood_);
   const auto target_soa = convertSoA(target_);
   const auto source_soa = convertSoA(source_);
   Eigen::Matrix4f current_guess = guess;
   const float scales[3] = {4.0f, 2.0f, 1.0f};
   for (float scale : scales) {
+    if (use_cuda_graph_ && scale != 1.0f) {
+      continue;
+    }
     const float res = resolution_ * scale;
     const float max_corr = res * 2.5f;
     if (target_.n > 0) {
-      gicp.setMaxCorrespondenceDistance(max_corr);
-      gicp.setInputTarget(target_soa, res);
+      gicp_->setMaxCorrespondenceDistance(max_corr);
+      gicp_->setInputTarget(target_soa, res);
     }
     if (source_.n > 0) {
-      gicp.setInputSource(source_soa);
+      gicp_->setInputSource(source_soa);
     }
-    gicp.align(current_guess);
-    if (gicp.getFinalNumIteration() == 0) {
+    gicp_->align(current_guess);
+    if (gicp_->getFinalNumIteration() == 0) {
       continue;
     }
-    current_guess = gicp.getFinalTransformation();
+    current_guess = gicp_->getFinalTransformation();
+    if (use_cuda_graph_) {
+      break;
+    }
   }
 
-  final_transformation_ = gicp.getFinalTransformation();
-  nr_iterations_ = gicp.getFinalNumIteration();
-  converged_ = gicp.hasConverged();
-  fitness_score_ = gicp.getFitnessScore();
+  final_transformation_ = gicp_->getFinalTransformation();
+  nr_iterations_ = gicp_->getFinalNumIteration();
+  converged_ = gicp_->hasConverged();
+  fitness_score_ = gicp_->getFitnessScore();
 }
 
 }  // namespace gpu
