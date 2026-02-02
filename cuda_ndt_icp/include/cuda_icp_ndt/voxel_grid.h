@@ -33,6 +33,9 @@ struct VoxelGridStatsHost {
   std::vector<float> mean_x;
   std::vector<float> mean_y;
   std::vector<float> mean_z;
+  std::vector<float> normal_x;
+  std::vector<float> normal_y;
+  std::vector<float> normal_z;
   std::vector<float> cov_xx;
   std::vector<float> cov_xy;
   std::vector<float> cov_xz;
@@ -69,6 +72,9 @@ struct VoxelGridStatsDevice {
   float* mean_x = nullptr;
   float* mean_y = nullptr;
   float* mean_z = nullptr;
+  float* normal_x = nullptr;
+  float* normal_y = nullptr;
+  float* normal_z = nullptr;
   float* cov_xx = nullptr;
   float* cov_xy = nullptr;
   float* cov_xz = nullptr;

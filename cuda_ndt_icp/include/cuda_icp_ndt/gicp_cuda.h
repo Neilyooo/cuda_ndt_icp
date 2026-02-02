@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <Eigen/Core>
 #include "cuda_icp_ndt/points_soa.h"
 #include "cuda_icp_ndt/registration_base.h"
@@ -17,12 +18,18 @@ public:
 
   void setMaxCorrespondenceDistance(float distance);
   void setUseVoxelLikelihood(bool enable);
+  void setUsePointToPlane(bool enable);
 
   void align(const Eigen::Matrix4f& guess);
 
   float getFitnessScore() const { return fitness_score_; }
+  const std::array<double, 21>& getLastNormalEquationsUpper() const { return last_A_upper_; }
+  const std::array<double, 6>& getLastNormalEquationsB() const { return last_b_; }
+  int getLastInliers() const { return last_inliers_; }
+  double getLastError() const { return last_error_; }
+  bool hasLastNormalEquations() const { return last_normal_valid_; }
 
-private:
+	private:
   PointsSoADevice d_target_;
   PointsSoADevice d_source_;
 
@@ -43,6 +50,7 @@ private:
   bool max_corr_set_ = false;
   int search_radius_ = 1;
   bool use_voxel_likelihood_ = false;
+  bool use_point_to_plane_ = false;
 
   VoxelGridIndexMeta target_stats_meta_;
   VoxelGridIndexMeta source_stats_meta_;
@@ -63,6 +71,11 @@ private:
   double* d_final_error_ = nullptr;
 
   float fitness_score_ = 0.0f;
+  std::array<double, 21> last_A_upper_{};
+  std::array<double, 6> last_b_{};
+  int last_inliers_ = 0;
+  double last_error_ = 0.0;
+  bool last_normal_valid_ = false;
   bool own_stream_ = false;
   cudaGraph_t graph_ = nullptr;
   cudaGraphExec_t graph_exec_ = nullptr;

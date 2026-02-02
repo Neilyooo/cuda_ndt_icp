@@ -147,6 +147,7 @@ __global__ void gicp_normal_equations_kernel(
     const int search_radius,
     const int min_points_per_voxel,
     const float* transform,
+    const int use_point_to_plane,
     const int* status,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
@@ -253,6 +254,44 @@ __global__ void gicp_normal_equations_kernel(
 
           if (tgt_stats.count[tgt_voxel_id] >= min_points_per_voxel &&
               src_stats.count[src_voxel_id] >= min_points_per_voxel) {
+            if (use_point_to_plane) {
+              const float nx = tgt_stats.normal_x[tgt_voxel_id];
+              const float ny = tgt_stats.normal_y[tgt_voxel_id];
+              const float nz = tgt_stats.normal_z[tgt_voxel_id];
+              const float n2 = nx * nx + ny * ny + nz * nz;
+              if (n2 > 1e-6f) {
+                const float qx = tgt_x[best_idx];
+                const float qy = tgt_y[best_idx];
+                const float qz = tgt_z[best_idx];
+                const float rx = px - qx;
+                const float ry = py - qy;
+                const float rz = pz - qz;
+                const float residual = nx * rx + ny * ry + nz * rz;
+
+                const float j0 = -ny * pz + nz * py;
+                const float j1 = nx * pz - nz * px;
+                const float j2 = -nx * py + ny * px;
+                const float j3 = nx;
+                const float j4 = ny;
+                const float j5 = nz;
+                const float j[6] = {j0, j1, j2, j3, j4, j5};
+
+                int k = 0;
+                for (int row = 0; row < 6; ++row) {
+                  for (int col = row; col < 6; ++col) {
+                    a[k++] = j[row] * j[col];
+                  }
+                }
+                b[0] = j0 * residual;
+                b[1] = j1 * residual;
+                b[2] = j2 * residual;
+                b[3] = j3 * residual;
+                b[4] = j4 * residual;
+                b[5] = j5 * residual;
+                inl = 1;
+                err = residual * residual;
+              }
+            } else {
               const float cxx = src_stats.cov_xx[src_voxel_id];
               const float cxy = src_stats.cov_xy[src_voxel_id];
               const float cxz = src_stats.cov_xz[src_voxel_id];
@@ -341,6 +380,7 @@ __global__ void gicp_normal_equations_kernel(
                 inl = 1;
                 err = rx * rx + ry * ry + rz * rz;
               }
+            }
           }
         }
       }
@@ -389,6 +429,7 @@ __global__ void gicp_vgicp_likelihood_kernel(
     const int search_radius,
     const int min_points_per_voxel,
     const float* transform,
+    const int use_point_to_plane,
     const int* status,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
@@ -500,6 +541,44 @@ __global__ void gicp_vgicp_likelihood_kernel(
           const int src_voxel_id = flattenIndex(src_vox.x, src_vox.y, src_vox.z, src_stats.dims);
           if (src_stats.count[src_voxel_id] >= min_points_per_voxel &&
               tgt_stats.count[best_voxel] >= min_points_per_voxel) {
+            if (use_point_to_plane) {
+              const float nx = tgt_stats.normal_x[best_voxel];
+              const float ny = tgt_stats.normal_y[best_voxel];
+              const float nz = tgt_stats.normal_z[best_voxel];
+              const float n2 = nx * nx + ny * ny + nz * nz;
+              if (n2 > 1e-6f) {
+                const float qx = tgt_stats.mean_x[best_voxel];
+                const float qy = tgt_stats.mean_y[best_voxel];
+                const float qz = tgt_stats.mean_z[best_voxel];
+                const float rx = px - qx;
+                const float ry = py - qy;
+                const float rz = pz - qz;
+                const float residual = nx * rx + ny * ry + nz * rz;
+
+                const float j0 = -ny * pz + nz * py;
+                const float j1 = nx * pz - nz * px;
+                const float j2 = -nx * py + ny * px;
+                const float j3 = nx;
+                const float j4 = ny;
+                const float j5 = nz;
+                const float j[6] = {j0, j1, j2, j3, j4, j5};
+
+                int k = 0;
+                for (int row = 0; row < 6; ++row) {
+                  for (int col = row; col < 6; ++col) {
+                    a[k++] = j[row] * j[col];
+                  }
+                }
+                b[0] = j0 * residual;
+                b[1] = j1 * residual;
+                b[2] = j2 * residual;
+                b[3] = j3 * residual;
+                b[4] = j4 * residual;
+                b[5] = j5 * residual;
+                inl = 1;
+                err = residual * residual;
+              }
+            } else {
             const float cxx = src_stats.cov_xx[src_voxel_id];
             const float cxy = src_stats.cov_xy[src_voxel_id];
             const float cxz = src_stats.cov_xz[src_voxel_id];
@@ -586,15 +665,16 @@ __global__ void gicp_vgicp_likelihood_kernel(
               b[1] = b1;
               b[2] = b2;
               b[3] = b3;
-              b[4] = b4;
-              b[5] = b5;
-              inl = 1;
-              err = rx * rx + ry * ry + rz * rz;
-            }
+            b[4] = b4;
+            b[5] = b5;
+            inl = 1;
+            err = rx * rx + ry * ry + rz * rz;
           }
+            }
         }
       }
     }
+  }
   }
 
   for (int i = 0; i < 21; ++i) {
@@ -904,6 +984,11 @@ void CudaGICP::setUseVoxelLikelihood(bool enable) {
   graph_dirty_ = true;
 }
 
+void CudaGICP::setUsePointToPlane(bool enable) {
+  use_point_to_plane_ = enable;
+  graph_dirty_ = true;
+}
+
 void CudaGICP::setInputSource(const PointsSoAHost& source) {
   if (source.n != last_source_n_ ||
       source.x.data() != last_source_x_ ||
@@ -928,6 +1013,7 @@ void CudaGICP::setInputSource(const PointsSoAHost& source) {
 }
 
 void CudaGICP::align(const Eigen::Matrix4f& guess) {
+  last_normal_valid_ = false;
   if (d_target_.n == 0 || d_source_.n == 0 || !grid_ready_ || !target_stats_ready_ || !source_stats_ready_) {
     converged_ = false;
     final_num_iterations_ = 0;
@@ -985,11 +1071,12 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
           if (use_voxel_likelihood_) {
             gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
                 d_source_, target_stats_dev_, source_stats_dev_, coarse_max_corr_distance2, coarse_search_radius, 3,
-                d_transform_, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+                d_transform_, use_point_to_plane_ ? 1 : 0, d_status_, d_A_, d_b_, d_inliers_, d_error_);
           } else {
             gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
                 d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, coarse_max_corr_distance2,
-                coarse_search_radius, 3, d_transform_, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+                coarse_search_radius, 3, d_transform_, use_point_to_plane_ ? 1 : 0,
+                d_status_, d_A_, d_b_, d_inliers_, d_error_);
           }
           gicp_solve_update_graph_kernel<<<1, 1, 0, stream_>>>(
               d_A_, d_b_, d_inliers_, d_error_, d_status_, iter, coarse_epsilon, d_transform_, d_step_norm_,
@@ -1012,11 +1099,12 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
         if (use_voxel_likelihood_) {
           gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
               d_source_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-              d_transform_, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+              d_transform_, use_point_to_plane_ ? 1 : 0, d_status_, d_A_, d_b_, d_inliers_, d_error_);
         } else {
           gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
               d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, max_corr_distance2_,
-              search_radius_, 3, d_transform_, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+              search_radius_, 3, d_transform_, use_point_to_plane_ ? 1 : 0,
+              d_status_, d_A_, d_b_, d_inliers_, d_error_);
         }
         gicp_solve_update_graph_kernel<<<1, 1, 0, stream_>>>(
             d_A_, d_b_, d_inliers_, d_error_, d_status_, iter, transformation_epsilon_, d_transform_, d_step_norm_,
@@ -1058,10 +1146,15 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     CUDA_CHECK(cudaMemcpyAsync(&h_final_error, d_final_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&h_error, d_error_, sizeof(double), cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(last_A_upper_.data(), d_A_, sizeof(double) * 21, cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(last_b_.data(), d_b_, sizeof(double) * 6, cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(final_transform_.data(), d_transform_, sizeof(float) * 16,
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+    last_inliers_ = h_inliers;
+    last_error_ = h_error;
+    last_normal_valid_ = true;
     if (h_status == 1) {
       converged_ = true;
       final_num_iterations_ = h_final_iter;
@@ -1080,6 +1173,8 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     return;
   }
 
+  int last_inliers = 0;
+  double last_error = 0.0;
   for (int iter = 0; iter < max_iterations_; ++iter) {
     CUDA_CHECK(cudaMemsetAsync(d_A_, 0, sizeof(double) * 21, stream_));
     CUDA_CHECK(cudaMemsetAsync(d_b_, 0, sizeof(double) * 6, stream_));
@@ -1091,11 +1186,11 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     if (use_voxel_likelihood_) {
       gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
           d_source_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-          d_transform_, nullptr, d_A_, d_b_, d_inliers_, d_error_);
+          d_transform_, use_point_to_plane_ ? 1 : 0, nullptr, d_A_, d_b_, d_inliers_, d_error_);
     } else {
       gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
           d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-          d_transform_, nullptr, d_A_, d_b_, d_inliers_, d_error_);
+          d_transform_, use_point_to_plane_ ? 1 : 0, nullptr, d_A_, d_b_, d_inliers_, d_error_);
     }
     CUDA_CHECK(cudaGetLastError());
     int h_inliers = 0;
@@ -1110,6 +1205,8 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     CUDA_CHECK(cudaMemcpyAsync(&h_step, d_step_norm_, sizeof(float), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 
+    last_inliers = h_inliers;
+    last_error = h_error;
     if (h_inliers == 0) {
       break;
     }
@@ -1123,9 +1220,14 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     }
   }
 
+  CUDA_CHECK(cudaMemcpyAsync(last_A_upper_.data(), d_A_, sizeof(double) * 21, cudaMemcpyDeviceToHost, stream_));
+  CUDA_CHECK(cudaMemcpyAsync(last_b_.data(), d_b_, sizeof(double) * 6, cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaMemcpyAsync(final_transform_.data(), d_transform_, sizeof(float) * 16,
                              cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
+  last_inliers_ = last_inliers;
+  last_error_ = last_error;
+  last_normal_valid_ = true;
 }
 
 }  // namespace cuda_icp_ndt

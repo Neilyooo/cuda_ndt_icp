@@ -40,6 +40,33 @@ bool invertSymmetric3x3(float xx, float xy, float xz,
   return true;
 }
 
+void dominantEigenvectorFromSym3x3(float xx, float xy, float xz,
+                                   float yy, float yz, float zz,
+                                   float* out_x, float* out_y, float* out_z) {
+  float vx = 1.0f;
+  float vy = 0.0f;
+  float vz = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    const float nx = xx * vx + xy * vy + xz * vz;
+    const float ny = xy * vx + yy * vy + yz * vz;
+    const float nz = xz * vx + yz * vy + zz * vz;
+    const float norm = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (norm < 1e-9f || !std::isfinite(norm)) {
+      *out_x = 0.0f;
+      *out_y = 0.0f;
+      *out_z = 0.0f;
+      return;
+    }
+    const float inv_norm = 1.0f / norm;
+    vx = nx * inv_norm;
+    vy = ny * inv_norm;
+    vz = nz * inv_norm;
+  }
+  *out_x = vx;
+  *out_y = vy;
+  *out_z = vz;
+}
+
 }  // namespace
 
 bool buildVoxelGridIndex(const PointsSoAHost& points, float voxel_size, VoxelGridIndexHost* out) {
@@ -136,6 +163,9 @@ bool buildVoxelGridStats(const PointsSoAHost& points,
   out->mean_x.assign(count, 0.0f);
   out->mean_y.assign(count, 0.0f);
   out->mean_z.assign(count, 0.0f);
+  out->normal_x.assign(count, 0.0f);
+  out->normal_y.assign(count, 0.0f);
+  out->normal_z.assign(count, 0.0f);
   out->cov_xx.assign(count, 0.0f);
   out->cov_xy.assign(count, 0.0f);
   out->cov_xz.assign(count, 0.0f);
@@ -217,6 +247,11 @@ bool buildVoxelGridStats(const PointsSoAHost& points,
       out->inv_yy[v] = inv_yy;
       out->inv_yz[v] = inv_yz;
       out->inv_zz[v] = inv_zz;
+      float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+      dominantEigenvectorFromSym3x3(inv_xx, inv_xy, inv_xz, inv_yy, inv_yz, inv_zz, &nx, &ny, &nz);
+      out->normal_x[v] = nx;
+      out->normal_y[v] = ny;
+      out->normal_z[v] = nz;
     }
   }
 
@@ -262,6 +297,9 @@ void VoxelGridStatsDevice::upload(const VoxelGridStatsHost& host, cudaStream_t s
   CUDA_CHECK(cudaMalloc(&mean_x, bytes_f));
   CUDA_CHECK(cudaMalloc(&mean_y, bytes_f));
   CUDA_CHECK(cudaMalloc(&mean_z, bytes_f));
+  CUDA_CHECK(cudaMalloc(&normal_x, bytes_f));
+  CUDA_CHECK(cudaMalloc(&normal_y, bytes_f));
+  CUDA_CHECK(cudaMalloc(&normal_z, bytes_f));
   CUDA_CHECK(cudaMalloc(&cov_xx, bytes_f));
   CUDA_CHECK(cudaMalloc(&cov_xy, bytes_f));
   CUDA_CHECK(cudaMalloc(&cov_xz, bytes_f));
@@ -279,6 +317,9 @@ void VoxelGridStatsDevice::upload(const VoxelGridStatsHost& host, cudaStream_t s
   CUDA_CHECK(cudaMemcpyAsync(mean_x, host.mean_x.data(), bytes_f, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(mean_y, host.mean_y.data(), bytes_f, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(mean_z, host.mean_z.data(), bytes_f, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(normal_x, host.normal_x.data(), bytes_f, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(normal_y, host.normal_y.data(), bytes_f, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(normal_z, host.normal_z.data(), bytes_f, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(cov_xx, host.cov_xx.data(), bytes_f, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(cov_xy, host.cov_xy.data(), bytes_f, cudaMemcpyHostToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(cov_xz, host.cov_xz.data(), bytes_f, cudaMemcpyHostToDevice, stream));
@@ -298,6 +339,9 @@ void VoxelGridStatsDevice::free() {
   if (mean_x) CUDA_CHECK(cudaFree(mean_x));
   if (mean_y) CUDA_CHECK(cudaFree(mean_y));
   if (mean_z) CUDA_CHECK(cudaFree(mean_z));
+  if (normal_x) CUDA_CHECK(cudaFree(normal_x));
+  if (normal_y) CUDA_CHECK(cudaFree(normal_y));
+  if (normal_z) CUDA_CHECK(cudaFree(normal_z));
   if (cov_xx) CUDA_CHECK(cudaFree(cov_xx));
   if (cov_xy) CUDA_CHECK(cudaFree(cov_xy));
   if (cov_xz) CUDA_CHECK(cudaFree(cov_xz));
@@ -312,6 +356,7 @@ void VoxelGridStatsDevice::free() {
   if (inv_zz) CUDA_CHECK(cudaFree(inv_zz));
   count = nullptr;
   mean_x = mean_y = mean_z = nullptr;
+  normal_x = normal_y = normal_z = nullptr;
   cov_xx = cov_xy = cov_xz = cov_yy = cov_yz = cov_zz = nullptr;
   inv_xx = inv_xy = inv_xz = inv_yy = inv_yz = inv_zz = nullptr;
 }

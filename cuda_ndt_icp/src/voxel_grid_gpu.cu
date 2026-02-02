@@ -238,6 +238,33 @@ __device__ bool invertSymmetric3x3(float xx, float xy, float xz,
   return true;
 }
 
+__device__ void dominantEigenvectorFromSym3x3(float xx, float xy, float xz,
+                                              float yy, float yz, float zz,
+                                              float* out_x, float* out_y, float* out_z) {
+  float vx = 1.0f;
+  float vy = 0.0f;
+  float vz = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    const float nx = xx * vx + xy * vy + xz * vz;
+    const float ny = xy * vx + yy * vy + yz * vz;
+    const float nz = xz * vx + yz * vy + zz * vz;
+    const float norm = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (norm < 1e-9f || !isfinite(norm)) {
+      *out_x = 0.0f;
+      *out_y = 0.0f;
+      *out_z = 0.0f;
+      return;
+    }
+    const float inv_norm = 1.0f / norm;
+    vx = nx * inv_norm;
+    vy = ny * inv_norm;
+    vz = nz * inv_norm;
+  }
+  *out_x = vx;
+  *out_y = vy;
+  *out_z = vz;
+}
+
 __global__ void voxel_finalize_kernel(int num_voxels,
                                       int min_points,
                                       float regularization,
@@ -248,6 +275,9 @@ __global__ void voxel_finalize_kernel(int num_voxels,
                                       float* mean_x,
                                       float* mean_y,
                                       float* mean_z,
+                                      float* normal_x,
+                                      float* normal_y,
+                                      float* normal_z,
                                       float* cov_xx,
                                       float* cov_xy,
                                       float* cov_xz,
@@ -264,6 +294,9 @@ __global__ void voxel_finalize_kernel(int num_voxels,
   if (id >= num_voxels) return;
   const int c = count[id];
   if (c < min_points) {
+    normal_x[id] = 0.0f;
+    normal_y[id] = 0.0f;
+    normal_z[id] = 0.0f;
     inv_xx[id] = 0.0f;
     inv_xy[id] = 0.0f;
     inv_xz[id] = 0.0f;
@@ -311,6 +344,11 @@ __global__ void voxel_finalize_kernel(int num_voxels,
     inv_yy[id] = iyy;
     inv_yz[id] = iyz;
     inv_zz[id] = izz;
+    float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+    dominantEigenvectorFromSym3x3(ixx, ixy, ixz, iyy, iyz, izz, &nx, &ny, &nz);
+    normal_x[id] = nx;
+    normal_y[id] = ny;
+    normal_z[id] = nz;
   } else {
     const float inv_reg = 1.0f / regularization;
     inv_xx[id] = inv_reg;
@@ -319,6 +357,9 @@ __global__ void voxel_finalize_kernel(int num_voxels,
     inv_yy[id] = inv_reg;
     inv_yz[id] = 0.0f;
     inv_zz[id] = inv_reg;
+    normal_x[id] = 0.0f;
+    normal_y[id] = 0.0f;
+    normal_z[id] = 0.0f;
   }
 }
 
@@ -500,6 +541,9 @@ bool buildVoxelGridStatsGPU(const PointsSoADevice& points,
   CUDA_CHECK(cudaMalloc(&out->mean_x, float_bytes));
   CUDA_CHECK(cudaMalloc(&out->mean_y, float_bytes));
   CUDA_CHECK(cudaMalloc(&out->mean_z, float_bytes));
+  CUDA_CHECK(cudaMalloc(&out->normal_x, float_bytes));
+  CUDA_CHECK(cudaMalloc(&out->normal_y, float_bytes));
+  CUDA_CHECK(cudaMalloc(&out->normal_z, float_bytes));
   CUDA_CHECK(cudaMalloc(&out->cov_xx, float_bytes));
   CUDA_CHECK(cudaMalloc(&out->cov_xy, float_bytes));
   CUDA_CHECK(cudaMalloc(&out->cov_xz, float_bytes));
@@ -517,6 +561,9 @@ bool buildVoxelGridStatsGPU(const PointsSoADevice& points,
   CUDA_CHECK(cudaMemsetAsync(out->mean_x, 0, float_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(out->mean_y, 0, float_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(out->mean_z, 0, float_bytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(out->normal_x, 0, float_bytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(out->normal_y, 0, float_bytes, stream));
+  CUDA_CHECK(cudaMemsetAsync(out->normal_z, 0, float_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(out->cov_xx, 0, float_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(out->cov_xy, 0, float_bytes, stream));
   CUDA_CHECK(cudaMemsetAsync(out->cov_xz, 0, float_bytes, stream));
@@ -585,6 +632,7 @@ bool buildVoxelGridStatsGPU(const PointsSoADevice& points,
       meta->voxel_size, meta->min_bound, meta->dims,
       out->count,
       out->mean_x, out->mean_y, out->mean_z,
+      out->normal_x, out->normal_y, out->normal_z,
       out->cov_xx, out->cov_xy, out->cov_xz,
       out->cov_yy, out->cov_yz, out->cov_zz,
       out->inv_xx, out->inv_xy, out->inv_xz,
