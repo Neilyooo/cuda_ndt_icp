@@ -1,6 +1,7 @@
 #include "cuda_icp_ndt/voxel_grid.h"
 
 #include <cmath>
+#include <cstdio>
 #include <thrust/device_ptr.h>
 #include <thrust/execution_policy.h>
 #include <thrust/extrema.h>
@@ -386,6 +387,20 @@ bool computeMinMax(const PointsSoADevice& points, float3* min_out, float3* max_o
   CUDA_CHECK(cudaMemcpyAsync(&max_z, minmax_z.second.get(), sizeof(float), cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
+  if (!std::isfinite(min_x) || !std::isfinite(max_x) ||
+      !std::isfinite(min_y) || !std::isfinite(max_y) ||
+      !std::isfinite(min_z) || !std::isfinite(max_z)) {
+    static int warn_count = 0;
+    if (warn_count < 5) {
+      std::fprintf(stderr,
+                   "[cuda_ndt_icp] computeMinMax non-finite bounds: "
+                   "min(%.6f, %.6f, %.6f) max(%.6f, %.6f, %.6f)\n",
+                   min_x, min_y, min_z, max_x, max_y, max_z);
+      ++warn_count;
+    }
+    return false;
+  }
+
   min_out->x = min_x;
   min_out->y = min_y;
   min_out->z = min_z;
@@ -395,9 +410,22 @@ bool computeMinMax(const PointsSoADevice& points, float3* min_out, float3* max_o
   return true;
 }
 
-bool computeDims(const float3& min_bound, const float3& max_bound, float voxel_size, float margin, int max_voxels,
-                 VoxelGridIndexMeta* meta) {
+bool computeDimsAdaptive(const float3& min_bound, const float3& max_bound, float voxel_size, float margin,
+                         int max_voxels, VoxelGridIndexMeta* meta, const char* tag) {
   if (!meta) {
+    return false;
+  }
+  if (!std::isfinite(min_bound.x) || !std::isfinite(min_bound.y) || !std::isfinite(min_bound.z) ||
+      !std::isfinite(max_bound.x) || !std::isfinite(max_bound.y) || !std::isfinite(max_bound.z)) {
+    static int warn_count = 0;
+    if (warn_count < 5) {
+      std::fprintf(stderr,
+                   "[cuda_ndt_icp] %s bounds non-finite: min(%.6f, %.6f, %.6f) max(%.6f, %.6f, %.6f)\n",
+                   tag ? tag : "grid",
+                   min_bound.x, min_bound.y, min_bound.z,
+                   max_bound.x, max_bound.y, max_bound.z);
+      ++warn_count;
+    }
     return false;
   }
   float3 min_expanded = min_bound;
@@ -410,23 +438,40 @@ bool computeDims(const float3& min_bound, const float3& max_bound, float voxel_s
     max_expanded.y += margin;
     max_expanded.z += margin;
   }
-  const int dim_x = static_cast<int>(floorf((max_expanded.x - min_expanded.x) / voxel_size)) + 1;
-  const int dim_y = static_cast<int>(floorf((max_expanded.y - min_expanded.y) / voxel_size)) + 1;
-  const int dim_z = static_cast<int>(floorf((max_expanded.z - min_expanded.z) / voxel_size)) + 1;
-  if (dim_x <= 0 || dim_y <= 0 || dim_z <= 0) {
-    return false;
+  float vs = voxel_size;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (!std::isfinite(vs) || vs <= 0.0f) {
+      return false;
+    }
+    const int dim_x = static_cast<int>(floorf((max_expanded.x - min_expanded.x) / vs)) + 1;
+    const int dim_y = static_cast<int>(floorf((max_expanded.y - min_expanded.y) / vs)) + 1;
+    const int dim_z = static_cast<int>(floorf((max_expanded.z - min_expanded.z) / vs)) + 1;
+    if (dim_x <= 0 || dim_y <= 0 || dim_z <= 0) {
+      return false;
+    }
+    const long long num_voxels = static_cast<long long>(dim_x)
+        * static_cast<long long>(dim_y)
+        * static_cast<long long>(dim_z);
+    if (num_voxels > 0 && num_voxels <= max_voxels) {
+      meta->voxel_size = vs;
+      meta->min_bound = min_expanded;
+      meta->dims = {dim_x, dim_y, dim_z};
+      meta->num_voxels = static_cast<int>(num_voxels);
+      return true;
+    }
+    static int warn_count = 0;
+    if (warn_count < 5) {
+      std::fprintf(stderr,
+                   "[cuda_ndt_icp] %s dims too large (attempt %d): "
+                   "voxel_size=%.3f dims=%d,%d,%d num=%lld (limit=%d), "
+                   "expanding voxel size.\n",
+                   tag ? tag : "grid",
+                   attempt, vs, dim_x, dim_y, dim_z, num_voxels, max_voxels);
+      ++warn_count;
+    }
+    vs *= 2.0f;
   }
-  const long long num_voxels = static_cast<long long>(dim_x)
-      * static_cast<long long>(dim_y)
-      * static_cast<long long>(dim_z);
-  if (num_voxels <= 0 || num_voxels > max_voxels) {
-    return false;
-  }
-  meta->voxel_size = voxel_size;
-  meta->min_bound = min_expanded;
-  meta->dims = {dim_x, dim_y, dim_z};
-  meta->num_voxels = static_cast<int>(num_voxels);
-  return true;
+  return false;
 }
 
 }  // namespace
@@ -448,7 +493,7 @@ bool buildVoxelGridIndexGPU(const PointsSoADevice& points,
     return false;
   }
   meta->num_points = points.n;
-  if (!computeDims(min_bound, max_bound, voxel_size, margin, max_voxels, meta)) {
+  if (!computeDimsAdaptive(min_bound, max_bound, voxel_size, margin, max_voxels, meta, "grid_index")) {
     return false;
   }
 
@@ -523,7 +568,7 @@ bool buildVoxelGridStatsGPU(const PointsSoADevice& points,
     return false;
   }
   meta->num_points = points.n;
-  if (!computeDims(min_bound, max_bound, voxel_size, margin, max_voxels, meta)) {
+  if (!computeDimsAdaptive(min_bound, max_bound, voxel_size, margin, max_voxels, meta, "grid_stats")) {
     return false;
   }
 

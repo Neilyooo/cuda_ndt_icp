@@ -20,6 +20,147 @@ __device__ __forceinline__ float warpReduceSum(float v) {
   return v;
 }
 
+__device__ __forceinline__ double dot6(const double* a, const double* b) {
+  double sum = 0.0;
+  for (int i = 0; i < 6; ++i) {
+    sum += a[i] * b[i];
+  }
+  return sum;
+}
+
+__device__ __forceinline__ void mat6Vec(const double A[6][6], const double* x, double* y) {
+  for (int r = 0; r < 6; ++r) {
+    double sum = 0.0;
+    for (int c = 0; c < 6; ++c) {
+      sum += A[r][c] * x[c];
+    }
+    y[r] = sum;
+  }
+}
+
+__device__ __forceinline__ void mat3Vec(const double A[3][3], const double* x, double* y) {
+  for (int r = 0; r < 3; ++r) {
+    y[r] = A[r][0] * x[0] + A[r][1] * x[1] + A[r][2] * x[2];
+  }
+}
+
+__device__ __forceinline__ void mat3Mul(const double A[3][3], const double B[3][3], double C[3][3]) {
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      C[r][c] = A[r][0] * B[0][c] + A[r][1] * B[1][c] + A[r][2] * B[2][c];
+    }
+  }
+}
+
+__device__ __forceinline__ void mat3Transpose(const double A[3][3], double AT[3][3]) {
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      AT[r][c] = A[c][r];
+    }
+  }
+}
+
+__device__ bool invertSymmetric3x3d(const double xx, const double xy, const double xz,
+                                    const double yy, const double yz, const double zz,
+                                    double* out_xx, double* out_xy, double* out_xz,
+                                    double* out_yy, double* out_yz, double* out_zz) {
+  const double det = xx * (yy * zz - yz * yz) - xy * (xy * zz - xz * yz) + xz * (xy * yz - xz * yy);
+  if (fabs(det) < 1e-12) {
+    return false;
+  }
+  const double inv_det = 1.0 / det;
+  *out_xx = (yy * zz - yz * yz) * inv_det;
+  *out_xy = (xz * yz - xy * zz) * inv_det;
+  *out_xz = (xy * yz - xz * yy) * inv_det;
+  *out_yy = (xx * zz - xz * xz) * inv_det;
+  *out_yz = (xz * xy - xx * yz) * inv_det;
+  *out_zz = (xx * yy - xy * xy) * inv_det;
+  return true;
+}
+
+__device__ void jacobiEigen3x3(const double A_in[3][3], double eigvals[3], double eigvecs[3][3]) {
+  double A[3][3];
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      A[r][c] = A_in[r][c];
+      eigvecs[r][c] = (r == c) ? 1.0 : 0.0;
+    }
+  }
+
+  for (int iter = 0; iter < 16; ++iter) {
+    int p = 0, q = 1;
+    double max_off = fabs(A[0][1]);
+    double a02 = fabs(A[0][2]);
+    double a12 = fabs(A[1][2]);
+    if (a02 > max_off) { max_off = a02; p = 0; q = 2; }
+    if (a12 > max_off) { max_off = a12; p = 1; q = 2; }
+    if (max_off < 1e-12) {
+      break;
+    }
+
+    const double app = A[p][p];
+    const double aqq = A[q][q];
+    const double apq = A[p][q];
+    const double tau = (aqq - app) / (2.0 * apq);
+    const double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                  : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+    const double c = 1.0 / sqrt(1.0 + t * t);
+    const double s = t * c;
+
+    A[p][p] = app - t * apq;
+    A[q][q] = aqq + t * apq;
+    A[p][q] = 0.0;
+    A[q][p] = 0.0;
+
+    for (int k = 0; k < 3; ++k) {
+      if (k != p && k != q) {
+        const double akp = A[k][p];
+        const double akq = A[k][q];
+        A[k][p] = c * akp - s * akq;
+        A[p][k] = A[k][p];
+        A[k][q] = s * akp + c * akq;
+        A[q][k] = A[k][q];
+      }
+    }
+
+    for (int k = 0; k < 3; ++k) {
+      const double vkp = eigvecs[k][p];
+      const double vkq = eigvecs[k][q];
+      eigvecs[k][p] = c * vkp - s * vkq;
+      eigvecs[k][q] = s * vkp + c * vkq;
+    }
+  }
+
+  eigvals[0] = A[0][0];
+  eigvals[1] = A[1][1];
+  eigvals[2] = A[2][2];
+
+  int order[3] = {0, 1, 2};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = i + 1; j < 3; ++j) {
+      if (eigvals[order[j]] < eigvals[order[i]]) {
+        int tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
+    }
+  }
+  double vals_sorted[3];
+  double vecs_sorted[3][3];
+  for (int i = 0; i < 3; ++i) {
+    vals_sorted[i] = eigvals[order[i]];
+    for (int r = 0; r < 3; ++r) {
+      vecs_sorted[r][i] = eigvecs[r][order[i]];
+    }
+  }
+  for (int i = 0; i < 3; ++i) {
+    eigvals[i] = vals_sorted[i];
+    for (int r = 0; r < 3; ++r) {
+      eigvecs[r][i] = vecs_sorted[r][i];
+    }
+  }
+}
+
 __device__ __forceinline__ int warpReduceSumInt(int v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_down_sync(0xffffffff, v, offset);
@@ -148,6 +289,7 @@ __global__ void gicp_normal_equations_kernel(
     const int min_points_per_voxel,
     const float* transform,
     const int use_point_to_plane,
+    const float normal_consistency_min_dot,
     const int* status,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
@@ -260,6 +402,16 @@ __global__ void gicp_normal_equations_kernel(
               const float nz = tgt_stats.normal_z[tgt_voxel_id];
               const float n2 = nx * nx + ny * ny + nz * nz;
               if (n2 > 1e-6f) {
+                bool valid = true;
+                if (normal_consistency_min_dot > 0.0f) {
+                  const float snx = src_stats.normal_x[src_voxel_id];
+                  const float sny = src_stats.normal_y[src_voxel_id];
+                  const float snz = src_stats.normal_z[src_voxel_id];
+                  const float dot = nx * snx + ny * sny + nz * snz;
+                  if (fabsf(dot) < normal_consistency_min_dot) {
+                    valid = false;
+                  }
+                }
                 const float qx = tgt_x[best_idx];
                 const float qy = tgt_y[best_idx];
                 const float qz = tgt_z[best_idx];
@@ -268,28 +420,80 @@ __global__ void gicp_normal_equations_kernel(
                 const float rz = pz - qz;
                 const float residual = nx * rx + ny * ry + nz * rz;
 
-                const float j0 = -ny * pz + nz * py;
-                const float j1 = nx * pz - nz * px;
-                const float j2 = -nx * py + ny * px;
-                const float j3 = nx;
-                const float j4 = ny;
-                const float j5 = nz;
-                const float j[6] = {j0, j1, j2, j3, j4, j5};
+                const float cxx = src_stats.cov_xx[src_voxel_id];
+                const float cxy = src_stats.cov_xy[src_voxel_id];
+                const float cxz = src_stats.cov_xz[src_voxel_id];
+                const float cyy = src_stats.cov_yy[src_voxel_id];
+                const float cyz = src_stats.cov_yz[src_voxel_id];
+                const float czz = src_stats.cov_zz[src_voxel_id];
 
-                int k = 0;
-                for (int row = 0; row < 6; ++row) {
-                  for (int col = row; col < 6; ++col) {
-                    a[k++] = j[row] * j[col];
-                  }
+                const float txx = tgt_stats.cov_xx[tgt_voxel_id];
+                const float txy = tgt_stats.cov_xy[tgt_voxel_id];
+                const float txz = tgt_stats.cov_xz[tgt_voxel_id];
+                const float tyy = tgt_stats.cov_yy[tgt_voxel_id];
+                const float tyz = tgt_stats.cov_yz[tgt_voxel_id];
+                const float tzz = tgt_stats.cov_zz[tgt_voxel_id];
+
+                const float r00f = r00, r01f = r01, r02f = r02;
+                const float r10f = r10, r11f = r11, r12f = r12;
+                const float r20f = r20, r21f = r21, r22f = r22;
+
+                const float rc00 = r00f * cxx + r01f * cxy + r02f * cxz;
+                const float rc01 = r00f * cxy + r01f * cyy + r02f * cyz;
+                const float rc02 = r00f * cxz + r01f * cyz + r02f * czz;
+
+                const float rc10 = r10f * cxx + r11f * cxy + r12f * cxz;
+                const float rc11 = r10f * cxy + r11f * cyy + r12f * cyz;
+                const float rc12 = r10f * cxz + r11f * cyz + r12f * czz;
+
+                const float rc20 = r20f * cxx + r21f * cxy + r22f * cxz;
+                const float rc21 = r20f * cxy + r21f * cyy + r22f * cyz;
+                const float rc22 = r20f * cxz + r21f * cyz + r22f * czz;
+
+                const float sxx = rc00 * r00f + rc01 * r01f + rc02 * r02f + txx;
+                const float sxy = rc00 * r10f + rc01 * r11f + rc02 * r12f + txy;
+                const float sxz = rc00 * r20f + rc01 * r21f + rc02 * r22f + txz;
+                const float syy = rc10 * r10f + rc11 * r11f + rc12 * r12f + tyy;
+                const float syz = rc10 * r20f + rc11 * r21f + rc12 * r22f + tyz;
+                const float szz = rc20 * r20f + rc21 * r21f + rc22 * r22f + tzz;
+
+                float inv_xx, inv_xy, inv_xz, inv_yy, inv_yz, inv_zz;
+                if (!invertSymmetric3x3(sxx, sxy, sxz, syy, syz, szz,
+                                        &inv_xx, &inv_xy, &inv_xz, &inv_yy, &inv_yz, &inv_zz)) {
+                  valid = false;
                 }
-                b[0] = j0 * residual;
-                b[1] = j1 * residual;
-                b[2] = j2 * residual;
-                b[3] = j3 * residual;
-                b[4] = j4 * residual;
-                b[5] = j5 * residual;
-                inl = 1;
-                err = residual * residual;
+                const float w0 = inv_xx * nx + inv_xy * ny + inv_xz * nz;
+                const float w1 = inv_xy * nx + inv_yy * ny + inv_yz * nz;
+                const float w2 = inv_xz * nx + inv_yz * ny + inv_zz * nz;
+                const float weight = nx * w0 + ny * w1 + nz * w2;
+                if (!(weight > 0.0f) || !isfinite(weight)) {
+                  valid = false;
+                }
+
+                if (valid) {
+                  const float j0 = -ny * pz + nz * py;
+                  const float j1 = nx * pz - nz * px;
+                  const float j2 = -nx * py + ny * px;
+                  const float j3 = nx;
+                  const float j4 = ny;
+                  const float j5 = nz;
+                  const float j[6] = {j0, j1, j2, j3, j4, j5};
+
+                  int k = 0;
+                  for (int row = 0; row < 6; ++row) {
+                    for (int col = row; col < 6; ++col) {
+                      a[k++] = weight * j[row] * j[col];
+                    }
+                  }
+                  b[0] = weight * j0 * residual;
+                  b[1] = weight * j1 * residual;
+                  b[2] = weight * j2 * residual;
+                  b[3] = weight * j3 * residual;
+                  b[4] = weight * j4 * residual;
+                  b[5] = weight * j5 * residual;
+                  inl = 1;
+                  err = residual * residual;
+                }
               }
             } else {
               const float cxx = src_stats.cov_xx[src_voxel_id];
@@ -430,6 +634,7 @@ __global__ void gicp_vgicp_likelihood_kernel(
     const int min_points_per_voxel,
     const float* transform,
     const int use_point_to_plane,
+    const float normal_consistency_min_dot,
     const int* status,
     double* A_upper, double* b_vec, int* inliers, double* total_error) {
 
@@ -547,6 +752,16 @@ __global__ void gicp_vgicp_likelihood_kernel(
               const float nz = tgt_stats.normal_z[best_voxel];
               const float n2 = nx * nx + ny * ny + nz * nz;
               if (n2 > 1e-6f) {
+                bool valid = true;
+                if (normal_consistency_min_dot > 0.0f) {
+                  const float snx = src_stats.normal_x[src_voxel_id];
+                  const float sny = src_stats.normal_y[src_voxel_id];
+                  const float snz = src_stats.normal_z[src_voxel_id];
+                  const float dot = nx * snx + ny * sny + nz * snz;
+                  if (fabsf(dot) < normal_consistency_min_dot) {
+                    valid = false;
+                  }
+                }
                 const float qx = tgt_stats.mean_x[best_voxel];
                 const float qy = tgt_stats.mean_y[best_voxel];
                 const float qz = tgt_stats.mean_z[best_voxel];
@@ -555,28 +770,80 @@ __global__ void gicp_vgicp_likelihood_kernel(
                 const float rz = pz - qz;
                 const float residual = nx * rx + ny * ry + nz * rz;
 
-                const float j0 = -ny * pz + nz * py;
-                const float j1 = nx * pz - nz * px;
-                const float j2 = -nx * py + ny * px;
-                const float j3 = nx;
-                const float j4 = ny;
-                const float j5 = nz;
-                const float j[6] = {j0, j1, j2, j3, j4, j5};
+                const float cxx = src_stats.cov_xx[src_voxel_id];
+                const float cxy = src_stats.cov_xy[src_voxel_id];
+                const float cxz = src_stats.cov_xz[src_voxel_id];
+                const float cyy = src_stats.cov_yy[src_voxel_id];
+                const float cyz = src_stats.cov_yz[src_voxel_id];
+                const float czz = src_stats.cov_zz[src_voxel_id];
 
-                int k = 0;
-                for (int row = 0; row < 6; ++row) {
-                  for (int col = row; col < 6; ++col) {
-                    a[k++] = j[row] * j[col];
-                  }
+                const float txx = tgt_stats.cov_xx[best_voxel];
+                const float txy = tgt_stats.cov_xy[best_voxel];
+                const float txz = tgt_stats.cov_xz[best_voxel];
+                const float tyy = tgt_stats.cov_yy[best_voxel];
+                const float tyz = tgt_stats.cov_yz[best_voxel];
+                const float tzz = tgt_stats.cov_zz[best_voxel];
+
+                const float r00f = r00, r01f = r01, r02f = r02;
+                const float r10f = r10, r11f = r11, r12f = r12;
+                const float r20f = r20, r21f = r21, r22f = r22;
+
+                const float rc00 = r00f * cxx + r01f * cxy + r02f * cxz;
+                const float rc01 = r00f * cxy + r01f * cyy + r02f * cyz;
+                const float rc02 = r00f * cxz + r01f * cyz + r02f * czz;
+
+                const float rc10 = r10f * cxx + r11f * cxy + r12f * cxz;
+                const float rc11 = r10f * cxy + r11f * cyy + r12f * cyz;
+                const float rc12 = r10f * cxz + r11f * cyz + r12f * czz;
+
+                const float rc20 = r20f * cxx + r21f * cxy + r22f * cxz;
+                const float rc21 = r20f * cxy + r21f * cyy + r22f * cyz;
+                const float rc22 = r20f * cxz + r21f * cyz + r22f * czz;
+
+                const float sxx = rc00 * r00f + rc01 * r01f + rc02 * r02f + txx;
+                const float sxy = rc00 * r10f + rc01 * r11f + rc02 * r12f + txy;
+                const float sxz = rc00 * r20f + rc01 * r21f + rc02 * r22f + txz;
+                const float syy = rc10 * r10f + rc11 * r11f + rc12 * r12f + tyy;
+                const float syz = rc10 * r20f + rc11 * r21f + rc12 * r22f + tyz;
+                const float szz = rc20 * r20f + rc21 * r21f + rc22 * r22f + tzz;
+
+                float inv_xx, inv_xy, inv_xz, inv_yy, inv_yz, inv_zz;
+                if (!invertSymmetric3x3(sxx, sxy, sxz, syy, syz, szz,
+                                        &inv_xx, &inv_xy, &inv_xz, &inv_yy, &inv_yz, &inv_zz)) {
+                  valid = false;
                 }
-                b[0] = j0 * residual;
-                b[1] = j1 * residual;
-                b[2] = j2 * residual;
-                b[3] = j3 * residual;
-                b[4] = j4 * residual;
-                b[5] = j5 * residual;
-                inl = 1;
-                err = residual * residual;
+                const float w0 = inv_xx * nx + inv_xy * ny + inv_xz * nz;
+                const float w1 = inv_xy * nx + inv_yy * ny + inv_yz * nz;
+                const float w2 = inv_xz * nx + inv_yz * ny + inv_zz * nz;
+                const float weight = nx * w0 + ny * w1 + nz * w2;
+                if (!(weight > 0.0f) || !isfinite(weight)) {
+                  valid = false;
+                }
+
+                if (valid) {
+                  const float j0 = -ny * pz + nz * py;
+                  const float j1 = nx * pz - nz * px;
+                  const float j2 = -nx * py + ny * px;
+                  const float j3 = nx;
+                  const float j4 = ny;
+                  const float j5 = nz;
+                  const float j[6] = {j0, j1, j2, j3, j4, j5};
+
+                  int k = 0;
+                  for (int row = 0; row < 6; ++row) {
+                    for (int col = row; col < 6; ++col) {
+                      a[k++] = weight * j[row] * j[col];
+                    }
+                  }
+                  b[0] = weight * j0 * residual;
+                  b[1] = weight * j1 * residual;
+                  b[2] = weight * j2 * residual;
+                  b[3] = weight * j3 * residual;
+                  b[4] = weight * j4 * residual;
+                  b[5] = weight * j5 * residual;
+                  inl = 1;
+                  err = residual * residual;
+                }
               }
             } else {
             const float cxx = src_stats.cov_xx[src_voxel_id];
@@ -714,6 +981,9 @@ __global__ void gicp_vgicp_likelihood_kernel(
 __global__ void gicp_solve_update_kernel(const double* A_upper,
                                         const double* b_vec,
                                         const int* inliers,
+                                        int use_dc_reg,
+                                        double kappa_target,
+                                        int pcg_iters,
                                         float* transform,
                                         float* step_norm) {
   if (threadIdx.x != 0 || blockIdx.x != 0) return;
@@ -733,6 +1003,181 @@ __global__ void gicp_solve_update_kernel(const double* A_upper,
   }
   for (int i = 0; i < 6; ++i) {
     A[i][6] = -b_vec[i];
+  }
+
+  if (use_dc_reg) {
+    double H[6][6];
+    for (int r = 0; r < 6; ++r) {
+      for (int c = 0; c < 6; ++c) {
+        H[r][c] = A[r][c];
+      }
+    }
+
+    double Htt[3][3];
+    double HRR[3][3];
+    double HtR[3][3];
+    double HRt[3][3];
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        Htt[r][c] = H[r][c];
+        HRR[r][c] = H[r + 3][c + 3];
+        HtR[r][c] = H[r][c + 3];
+        HRt[r][c] = H[r + 3][c];
+      }
+    }
+
+    double invHtt_xx, invHtt_xy, invHtt_xz, invHtt_yy, invHtt_yz, invHtt_zz;
+    double invHRR_xx, invHRR_xy, invHRR_xz, invHRR_yy, invHRR_yz, invHRR_zz;
+    if (!invertSymmetric3x3d(Htt[0][0], Htt[0][1], Htt[0][2], Htt[1][1], Htt[1][2], Htt[2][2],
+                             &invHtt_xx, &invHtt_xy, &invHtt_xz, &invHtt_yy, &invHtt_yz, &invHtt_zz) ||
+        !invertSymmetric3x3d(HRR[0][0], HRR[0][1], HRR[0][2], HRR[1][1], HRR[1][2], HRR[2][2],
+                             &invHRR_xx, &invHRR_xy, &invHRR_xz, &invHRR_yy, &invHRR_yz, &invHRR_zz)) {
+      use_dc_reg = 0;
+    } else {
+      double invHtt[3][3] = {
+          {invHtt_xx, invHtt_xy, invHtt_xz},
+          {invHtt_xy, invHtt_yy, invHtt_yz},
+          {invHtt_xz, invHtt_yz, invHtt_zz}
+      };
+      double invHRR[3][3] = {
+          {invHRR_xx, invHRR_xy, invHRR_xz},
+          {invHRR_xy, invHRR_yy, invHRR_yz},
+          {invHRR_xz, invHRR_yz, invHRR_zz}
+      };
+
+      double tmp1[3][3];
+      double tmp2[3][3];
+      double SR[3][3];
+      double St[3][3];
+
+      mat3Mul(HRt, invHtt, tmp1);
+      mat3Mul(tmp1, HtR, tmp2);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          SR[r][c] = HRR[r][c] - tmp2[r][c];
+        }
+      }
+
+      mat3Mul(HtR, invHRR, tmp1);
+      mat3Mul(tmp1, HRt, tmp2);
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+          St[r][c] = Htt[r][c] - tmp2[r][c];
+        }
+      }
+
+      double eigR[3];
+      double eigV_R[3][3];
+      double eigT[3];
+      double eigV_T[3][3];
+      jacobiEigen3x3(SR, eigR, eigV_R);
+      jacobiEigen3x3(St, eigT, eigV_T);
+
+      const double eps = 1e-12;
+      double maxR = fmax(fmax(eigR[0], eigR[1]), eigR[2]);
+      double maxT = fmax(fmax(eigT[0], eigT[1]), eigT[2]);
+      if (!(maxR > 0.0) || !(maxT > 0.0)) {
+        use_dc_reg = 0;
+      } else {
+        const double kappa = fmax(kappa_target, 1.0);
+        double clampR = maxR / kappa;
+        double clampT = maxT / kappa;
+        double invR[3];
+        double invT[3];
+        for (int i = 0; i < 3; ++i) {
+          const double vR = fmax(eigR[i], clampR);
+          const double vT = fmax(eigT[i], clampT);
+          invR[i] = 1.0 / fmax(vR, eps);
+          invT[i] = 1.0 / fmax(vT, eps);
+        }
+
+        double PR[3][3];
+        double PT[3][3];
+        double Vt[3][3];
+        double Vr[3][3];
+        for (int r = 0; r < 3; ++r) {
+          for (int c = 0; c < 3; ++c) {
+            Vr[r][c] = eigV_R[r][c];
+            Vt[r][c] = eigV_T[r][c];
+          }
+        }
+        double VrT[3][3];
+        double VtT[3][3];
+        mat3Transpose(Vr, VrT);
+        mat3Transpose(Vt, VtT);
+
+        double DinvR[3][3] = {{invR[0], 0.0, 0.0}, {0.0, invR[1], 0.0}, {0.0, 0.0, invR[2]}};
+        double DinvT[3][3] = {{invT[0], 0.0, 0.0}, {0.0, invT[1], 0.0}, {0.0, 0.0, invT[2]}};
+        mat3Mul(Vr, DinvR, tmp1);
+        mat3Mul(tmp1, VrT, PR);
+        mat3Mul(Vt, DinvT, tmp1);
+        mat3Mul(tmp1, VtT, PT);
+
+        double b[6];
+        for (int i = 0; i < 6; ++i) {
+          b[i] = A[i][6];
+        }
+
+        double x[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double r[6];
+        for (int i = 0; i < 6; ++i) {
+          r[i] = b[i];
+        }
+        double z[6];
+        mat3Vec(PT, r, z);
+        mat3Vec(PR, r + 3, z + 3);
+
+        double p[6];
+        for (int i = 0; i < 6; ++i) {
+          p[i] = z[i];
+        }
+        double rz = dot6(r, z);
+        const double tol = 1e-8;
+        const int iters = pcg_iters > 0 ? pcg_iters : 8;
+        for (int iter = 0; iter < iters; ++iter) {
+          double Hp[6];
+          mat6Vec(H, p, Hp);
+          double denom = dot6(p, Hp);
+          if (fabs(denom) < eps) {
+            break;
+          }
+          double alpha = rz / denom;
+          for (int i = 0; i < 6; ++i) {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * Hp[i];
+          }
+          double rnorm = sqrt(dot6(r, r));
+          if (rnorm < tol) {
+            break;
+          }
+          mat3Vec(PT, r, z);
+          mat3Vec(PR, r + 3, z + 3);
+          double rz_new = dot6(r, z);
+          double beta = rz_new / fmax(rz, eps);
+          for (int i = 0; i < 6; ++i) {
+            p[i] = z[i] + beta * p[i];
+          }
+          rz = rz_new;
+        }
+
+        float dx[6];
+        float norm2 = 0.0f;
+        for (int i = 0; i < 6; ++i) {
+          dx[i] = static_cast<float>(x[i]);
+          norm2 += dx[i] * dx[i];
+        }
+        *step_norm = sqrtf(norm2);
+
+        float delta[16];
+        se3Exp(dx, delta);
+        float updated[16];
+        matMul4x4(delta, transform, updated);
+        for (int i = 0; i < 16; ++i) {
+          transform[i] = updated[i];
+        }
+        return;
+      }
+    }
   }
 
   for (int col = 0; col < 6; ++col) {
@@ -989,17 +1434,36 @@ void CudaGICP::setUsePointToPlane(bool enable) {
   graph_dirty_ = true;
 }
 
-void CudaGICP::setInputSource(const PointsSoAHost& source) {
-  if (source.n != last_source_n_ ||
-      source.x.data() != last_source_x_ ||
-      source.y.data() != last_source_y_ ||
-      source.z.data() != last_source_z_) {
-    d_source_.upload(source, stream_);
-    last_source_n_ = source.n;
-    last_source_x_ = source.x.data();
-    last_source_y_ = source.y.data();
-    last_source_z_ = source.z.data();
+void CudaGICP::setNormalConsistencyMinDot(float min_dot) {
+  normal_consistency_min_dot_ = min_dot;
+  graph_dirty_ = true;
+}
+
+void CudaGICP::setUseDCReg(bool enable) {
+  use_dc_reg_ = enable;
+  if (enable) {
+    use_cuda_graph_ = false;
   }
+  graph_dirty_ = true;
+}
+
+void CudaGICP::setDCRegKappaTarget(float kappa_target) {
+  dc_reg_kappa_target_ = kappa_target;
+  graph_dirty_ = true;
+}
+
+void CudaGICP::setDCRegPCGIterations(int iters) {
+  dc_reg_pcg_iters_ = iters;
+  graph_dirty_ = true;
+}
+
+void CudaGICP::setInputSource(const PointsSoAHost& source) {
+  // Source scans change every frame; always upload to avoid stale device data.
+  d_source_.upload(source, stream_);
+  last_source_n_ = source.n;
+  last_source_x_ = source.x.data();
+  last_source_y_ = source.y.data();
+  last_source_z_ = source.z.data();
   source_stats_ready_ = false;
   const float voxel_size = grid_ready_ ? grid_meta_.voxel_size : 1.0f;
   source_stats_ready_ = buildVoxelGridStatsGPU(
@@ -1026,7 +1490,8 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
   converged_ = false;
   final_num_iterations_ = 0;
 
-  if (use_cuda_graph_) {
+  const bool use_graph = use_cuda_graph_ && !use_dc_reg_;
+  if (use_graph) {
     if (use_multi_pass_graph_ != last_multi_pass_) {
       graph_dirty_ = true;
       last_multi_pass_ = use_multi_pass_graph_;
@@ -1071,11 +1536,12 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
           if (use_voxel_likelihood_) {
             gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
                 d_source_, target_stats_dev_, source_stats_dev_, coarse_max_corr_distance2, coarse_search_radius, 3,
-                d_transform_, use_point_to_plane_ ? 1 : 0, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+                d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
+                d_status_, d_A_, d_b_, d_inliers_, d_error_);
           } else {
             gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
                 d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, coarse_max_corr_distance2,
-                coarse_search_radius, 3, d_transform_, use_point_to_plane_ ? 1 : 0,
+                coarse_search_radius, 3, d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
                 d_status_, d_A_, d_b_, d_inliers_, d_error_);
           }
           gicp_solve_update_graph_kernel<<<1, 1, 0, stream_>>>(
@@ -1099,11 +1565,12 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
         if (use_voxel_likelihood_) {
           gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
               d_source_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-              d_transform_, use_point_to_plane_ ? 1 : 0, d_status_, d_A_, d_b_, d_inliers_, d_error_);
+              d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
+              d_status_, d_A_, d_b_, d_inliers_, d_error_);
         } else {
           gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
               d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, max_corr_distance2_,
-              search_radius_, 3, d_transform_, use_point_to_plane_ ? 1 : 0,
+              search_radius_, 3, d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
               d_status_, d_A_, d_b_, d_inliers_, d_error_);
         }
         gicp_solve_update_graph_kernel<<<1, 1, 0, stream_>>>(
@@ -1186,18 +1653,23 @@ void CudaGICP::align(const Eigen::Matrix4f& guess) {
     if (use_voxel_likelihood_) {
       gicp_vgicp_likelihood_kernel<<<blocks, threads, 0, stream_>>>(
           d_source_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-          d_transform_, use_point_to_plane_ ? 1 : 0, nullptr, d_A_, d_b_, d_inliers_, d_error_);
+          d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
+          nullptr, d_A_, d_b_, d_inliers_, d_error_);
     } else {
       gicp_normal_equations_kernel<<<blocks, threads, 0, stream_>>>(
           d_source_, d_target_, grid_dev_, target_stats_dev_, source_stats_dev_, max_corr_distance2_, search_radius_, 3,
-          d_transform_, use_point_to_plane_ ? 1 : 0, nullptr, d_A_, d_b_, d_inliers_, d_error_);
+          d_transform_, use_point_to_plane_ ? 1 : 0, normal_consistency_min_dot_,
+          nullptr, d_A_, d_b_, d_inliers_, d_error_);
     }
     CUDA_CHECK(cudaGetLastError());
     int h_inliers = 0;
     double h_error = 0.0;
     float h_step = 0.0f;
 
-    gicp_solve_update_kernel<<<1, 1, 0, stream_>>>(d_A_, d_b_, d_inliers_, d_transform_, d_step_norm_);
+    gicp_solve_update_kernel<<<1, 1, 0, stream_>>>(
+        d_A_, d_b_, d_inliers_,
+        use_dc_reg_ ? 1 : 0, static_cast<double>(dc_reg_kappa_target_), dc_reg_pcg_iters_,
+        d_transform_, d_step_norm_);
     CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(cudaMemcpyAsync(&h_inliers, d_inliers_, sizeof(int), cudaMemcpyDeviceToHost, stream_));

@@ -19,6 +19,10 @@ public:
   void setMaxCorrespondenceDistance(float distance);
   void setUseVoxelLikelihood(bool enable);
   void setUsePointToPlane(bool enable);
+  void setNormalConsistencyMinDot(float min_dot);
+  void setUseDCReg(bool enable);
+  void setDCRegKappaTarget(float kappa_target);
+  void setDCRegPCGIterations(int iters);
 
   void align(const Eigen::Matrix4f& guess);
 
@@ -51,6 +55,10 @@ public:
   int search_radius_ = 1;
   bool use_voxel_likelihood_ = false;
   bool use_point_to_plane_ = false;
+  float normal_consistency_min_dot_ = 0.0f;
+  bool use_dc_reg_ = false;
+  float dc_reg_kappa_target_ = 10.0f;
+  int dc_reg_pcg_iters_ = 8;
 
   VoxelGridIndexMeta target_stats_meta_;
   VoxelGridIndexMeta source_stats_meta_;

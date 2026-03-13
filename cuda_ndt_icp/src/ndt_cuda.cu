@@ -561,16 +561,11 @@ void CudaNDT::setInputTarget(const PointsSoAHost& target,
                              float voxel_size,
                              int min_points_per_voxel) {
   min_points_per_voxel_ = min_points_per_voxel;
-  if (target.n != last_target_n_ ||
-      target.x.data() != last_target_x_ ||
-      target.y.data() != last_target_y_ ||
-      target.z.data() != last_target_z_) {
-    d_target_.upload(target, stream_);
-    last_target_n_ = target.n;
-    last_target_x_ = target.x.data();
-    last_target_y_ = target.y.data();
-    last_target_z_ = target.z.data();
-  }
+  d_target_.upload(target, stream_);
+  last_target_n_ = target.n;
+  last_target_x_ = target.x.data();
+  last_target_y_ = target.y.data();
+  last_target_z_ = target.z.data();
   stats_ready_ = false;
   if (!max_corr_set_) {
     max_corr_distance_ = voxel_size * 2.5f;
@@ -600,17 +595,15 @@ void CudaNDT::setSearchRadius(int radius) {
 }
 
 void CudaNDT::setInputSource(const PointsSoAHost& source) {
-  if (source.n != last_source_n_ ||
-      source.x.data() != last_source_x_ ||
-      source.y.data() != last_source_y_ ||
-      source.z.data() != last_source_z_) {
-    d_source_.upload(source, stream_);
-    last_source_n_ = source.n;
-    last_source_x_ = source.x.data();
-    last_source_y_ = source.y.data();
-    last_source_z_ = source.z.data();
+  const bool shape_changed = source.n != last_source_n_;
+  d_source_.upload(source, stream_);
+  last_source_n_ = source.n;
+  last_source_x_ = source.x.data();
+  last_source_y_ = source.y.data();
+  last_source_z_ = source.z.data();
+  if (shape_changed) {
+    graph_dirty_ = true;
   }
-  graph_dirty_ = true;
 }
 
 void CudaNDT::align(const Eigen::Matrix4f& guess) {
@@ -625,6 +618,9 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
   CUDA_CHECK(cudaMemcpyAsync(d_transform_, guess.data(), sizeof(float) * 16, cudaMemcpyHostToDevice, stream_));
   converged_ = false;
   final_num_iterations_ = 0;
+  last_graph_rebuilt_ = false;
+  const float base_max_corr_distance2 = max_corr_distance2_;
+  const int base_search_radius = search_radius_;
   bool expanded_once = false;
 
   if (use_cuda_graph_) {
@@ -703,6 +699,7 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
       CUDA_CHECK(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0));
       graph_iterations_ = max_iterations_;
       graph_dirty_ = false;
+      last_graph_rebuilt_ = true;
     }
 
     if (use_multi_pass_graph_) {
@@ -808,6 +805,8 @@ void CudaNDT::align(const Eigen::Matrix4f& guess) {
   CUDA_CHECK(cudaMemcpyAsync(final_transform_.data(), d_transform_, sizeof(float) * 16,
                              cudaMemcpyDeviceToHost, stream_));
   CUDA_CHECK(cudaStreamSynchronize(stream_));
+  max_corr_distance2_ = base_max_corr_distance2;
+  search_radius_ = base_search_radius;
 }
 
 }  // namespace cuda_icp_ndt

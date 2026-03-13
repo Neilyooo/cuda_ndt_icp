@@ -23,6 +23,11 @@ public:
   void align(const Eigen::Matrix4f& guess);
 
   float getTransformationProbability() const { return transformation_probability_; }
+  float getMaxCorrespondenceDistance() const { return max_corr_distance_; }
+  int getSearchRadius() const { return search_radius_; }
+  int getSourcePointCount() const { return d_source_.n; }
+  int getTargetPointCount() const { return d_target_.n; }
+  bool wasGraphRebuilt() const { return last_graph_rebuilt_; }
 
 private:
   PointsSoADevice d_target_;
@@ -68,6 +73,7 @@ private:
   cudaGraphExec_t graph_exec_coarse_ = nullptr;
   int graph_iterations_coarse_ = -1;
   bool last_multi_pass_ = false;
+  bool last_graph_rebuilt_ = false;
 };
 
 }  // namespace cuda_icp_ndt
